@@ -2,11 +2,126 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 全局基础样式：Element Plus 配色方案 */
+/* ==========================================================================
+   全局设计令牌
+   石墨中性底 + 单一靛蓝强调 + 语义色（绿/琥珀/红）+ 信息蓝
+   与 tailwind.config.js 色阶一致，并同步覆盖 Element Plus 变量。
+   原则：中性色承担绝大部分界面；靛蓝只表达「选中 / 主操作 / 链接」；
+   语义色只在表达状态时出现。
+   ========================================================================== */
 @layer base {
   :root {
-    --color-bg: #f5f7fa;
-    --color-text: #303133;
+    --color-bg: #f7f8fa;
+    --color-surface: #ffffff;
+    --color-surface-sunken: #f7f8fa;
+    --color-text: #1b2028;
+    --color-text-secondary: #3f4652;
+    --color-muted: #6f7785;
+    --color-faint: #a2a9b6;
+    --color-border: #e3e6ec;
+    --color-border-strong: #cfd4dd;
+
+    --color-primary: #3f4bd0;
+    --color-primary-hover: #333ca8;
+    --color-primary-soft: #eef1fe;
+    --color-primary-border: #c2cbfb;
+
+    --color-success: #217b57;
+    --color-success-soft: #eefaf4;
+    --color-success-border: #b0e4cb;
+
+    --color-warning: #ad6c1a;
+    --color-warning-hover: #8a5218;
+    --color-warning-soft: #fdf8ee;
+    --color-warning-border: #f2d89e;
+
+    --color-danger: #b6333a;
+    --color-danger-hover: #972a31;
+    --color-danger-soft: #fdf2f2;
+    --color-danger-border: #f6cbcb;
+
+    --color-info: #335c96;
+    --color-info-soft: #eff5fb;
+    --color-info-border: #bcd3ec;
+
+    /* ---- Element Plus 主题变量 ---- */
+    --el-color-primary: #3f4bd0;
+    --el-color-primary-light-3: #6f80ee;
+    --el-color-primary-light-5: #9aa8f6;
+    --el-color-primary-light-7: #c2cbfb;
+    --el-color-primary-light-8: #dfe4fd;
+    --el-color-primary-light-9: #eef1fe;
+    --el-color-primary-dark-2: #333ca8;
+
+    --el-color-success: #217b57;
+    --el-color-success-light-3: #4cb689;
+    --el-color-success-light-5: #7fd0ac;
+    --el-color-success-light-7: #b0e4cb;
+    --el-color-success-light-8: #d6f2e3;
+    --el-color-success-light-9: #eefaf4;
+    --el-color-success-dark-2: #1c6247;
+
+    --el-color-warning: #ad6c1a;
+    --el-color-warning-light-3: #cc8a22;
+    --el-color-warning-light-5: #dfa23c;
+    --el-color-warning-light-7: #f2d89e;
+    --el-color-warning-light-8: #f9edcf;
+    --el-color-warning-light-9: #fdf8ee;
+    --el-color-warning-dark-2: #8a5218;
+
+    --el-color-danger: #b6333a;
+    --el-color-danger-light-3: #d04b4f;
+    --el-color-danger-light-5: #e27474;
+    --el-color-danger-light-7: #f6cbcb;
+    --el-color-danger-light-8: #fbe3e3;
+    --el-color-danger-light-9: #fdf2f2;
+    --el-color-danger-dark-2: #972a31;
+
+    --el-color-error: #b6333a;
+    --el-color-error-light-3: #d04b4f;
+    --el-color-error-light-5: #e27474;
+    --el-color-error-light-7: #f6cbcb;
+    --el-color-error-light-8: #fbe3e3;
+    --el-color-error-light-9: #fdf2f2;
+    --el-color-error-dark-2: #972a31;
+
+    --el-color-info: #6f7785;
+    --el-color-info-light-3: #8d94a1;
+    --el-color-info-light-5: #a2a9b6;
+    --el-color-info-light-7: #cfd4dd;
+    --el-color-info-light-8: #e3e6ec;
+    --el-color-info-light-9: #eff1f5;
+    --el-color-info-dark-2: #565e6b;
+
+    --el-text-color-primary: #1b2028;
+    --el-text-color-regular: #3f4652;
+    --el-text-color-secondary: #6f7785;
+    --el-text-color-placeholder: #a2a9b6;
+    --el-text-color-disabled: #cfd4dd;
+    --el-border-color: #cfd4dd;
+    --el-border-color-light: #e3e6ec;
+    --el-border-color-lighter: #eff1f5;
+    --el-border-color-extra-light: #f7f8fa;
+    --el-border-color-dark: #a2a9b6;
+    --el-border-color-darker: #6f7785;
+    --el-fill-color: #eff1f5;
+    --el-fill-color-light: #f7f8fa;
+    --el-fill-color-lighter: #fafbfc;
+    --el-fill-color-dark: #e3e6ec;
+    --el-fill-color-darker: #cfd4dd;
+    --el-bg-color: #ffffff;
+    --el-bg-color-page: #f7f8fa;
+    --el-bg-color-overlay: #ffffff;
+    --el-overlay-color-lighter: rgba(16, 20, 26, 0.45);
+
+    --el-border-radius-base: 6px;
+    --el-border-radius-small: 4px;
+    --el-dialog-border-radius: 10px;
+    --el-box-shadow-light: 0 4px 16px -6px rgba(16, 20, 26, 0.16);
+    --el-box-shadow: 0 8px 28px -10px rgba(16, 20, 26, 0.2);
+
+    --el-font-size-base: 13px;
+    --el-font-size-small: 12px;
   }
 
   html, body, #app {
@@ -20,115 +135,464 @@
   }
 
   body {
-    font-family: 'Plus Jakarta Sans', 'Noto Sans SC', system-ui, sans-serif;
-    background: var(--color-bg);
+    font-family: 'Manrope', 'Noto Sans SC', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    background-color: var(--color-bg);
     color: var(--color-text);
+    font-size: 13px;
+    line-height: 1.55;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
+  /* 数字统一等宽 + 表格数字对齐，日期/统计不再跳字 */
   .num, .mono {
-    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
 }
 
 @layer components {
+  /* ---- 容器 ---- */
   .card {
-    @apply bg-white border border-gray-200 rounded-lg;
-    box-shadow: 0 1px 3px 0 rgba(0,0,0,0.04), 0 1px 2px 0 rgba(0,0,0,0.03);
+    @apply bg-white rounded-lg;
+    border: 1px solid var(--color-border);
   }
 
+  .page {
+    @apply px-6 py-5 max-w-[1440px] mx-auto;
+  }
+
+  .page-head {
+    @apply flex items-start justify-between gap-4 flex-wrap mb-4;
+  }
+
+  .page-title {
+    @apply text-lg font-semibold tracking-tight;
+    color: var(--color-text);
+  }
+
+  .page-desc {
+    @apply text-xs mt-0.5;
+    color: var(--color-muted);
+  }
+
+  /* 工具条：一行承载筛选 + 操作，替代过去散落的卡片 */
+  .toolbar {
+    @apply flex items-center gap-2 flex-wrap px-3 py-2 bg-white rounded-lg mb-3;
+    border: 1px solid var(--color-border);
+  }
+
+  .toolbar-label {
+    @apply text-xs shrink-0;
+    color: var(--color-muted);
+  }
+
+  .divider-v {
+    @apply w-px h-4 shrink-0;
+    background: var(--color-border);
+  }
+
+  /* ---- 按钮：只有三种层级 ----
+     primary = 页面唯一主操作（实心靛蓝）
+     ghost   = 次要操作（白底描边）
+     quiet   = 表格行内/工具条里的低权重操作（无边框） */
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2
-           bg-blue-500 text-white rounded-md font-medium text-sm
-           hover:bg-blue-600 active:bg-blue-700
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
            transition-colors duration-150
-           disabled:opacity-50 disabled:cursor-not-allowed;
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-primary);
+    border: 1px solid var(--color-primary);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--color-primary-hover);
+    border-color: var(--color-primary-hover);
   }
 
   .btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2
-           bg-white text-gray-600 border border-gray-200 rounded-md font-medium text-sm
-           hover:bg-gray-50 hover:border-gray-300
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
            transition-colors duration-150
-           disabled:opacity-50 disabled:cursor-not-allowed;
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border-strong);
+    color: var(--color-text-secondary);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--color-surface-sunken);
+    border-color: var(--color-faint);
+    color: var(--color-text);
+  }
+
+  .btn-quiet {
+    @apply inline-flex items-center justify-center gap-1 px-2 py-1
+           rounded font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    color: var(--color-muted);
+  }
+  .btn-quiet:hover:not(:disabled) {
+    background: var(--color-surface-sunken);
+    color: var(--color-text);
+  }
+
+  .btn-soft {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-primary-soft);
+    border: 1px solid var(--color-primary-border);
+    color: var(--color-primary);
+  }
+  .btn-soft:hover:not(:disabled) {
+    background: #dfe4fd;
+    border-color: #9aa8f6;
+  }
+
+  .btn-warning {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-warning-soft);
+    border: 1px solid var(--color-warning-border);
+    color: var(--color-warning);
+  }
+  .btn-warning:hover:not(:disabled) {
+    background: #f9edcf;
+    border-color: var(--color-warning);
+  }
+
+  .btn-warning-solid {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-warning);
+    border: 1px solid var(--color-warning);
+    color: #fff;
+  }
+  .btn-warning-solid:hover:not(:disabled) {
+    background: var(--color-warning-hover);
+    border-color: var(--color-warning-hover);
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2
-           bg-red-500 text-white rounded-md font-medium text-sm
-           hover:bg-red-600 transition-colors duration-150;
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-danger);
+    border: 1px solid var(--color-danger);
+    color: #fff;
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: var(--color-danger-hover);
+    border-color: var(--color-danger-hover);
   }
 
+  .btn-danger-outline {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5
+           rounded-md font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    background: var(--color-surface);
+    border: 1px solid var(--color-danger-border);
+    color: var(--color-danger);
+  }
+  .btn-danger-outline:hover:not(:disabled) {
+    background: var(--color-danger-soft);
+    border-color: var(--color-danger);
+  }
+
+  .btn-danger-ghost {
+    @apply inline-flex items-center justify-center gap-1 px-2 py-1
+           rounded font-medium text-[13px] leading-5 whitespace-nowrap
+           transition-colors duration-150
+           disabled:opacity-40 disabled:cursor-not-allowed;
+    color: var(--color-danger);
+  }
+  .btn-danger-ghost:hover:not(:disabled) {
+    background: var(--color-danger-soft);
+  }
+
+  .btn-primary:focus-visible,
+  .btn-ghost:focus-visible,
+  .btn-quiet:focus-visible,
+  .btn-soft:focus-visible,
+  .btn-warning:focus-visible,
+  .btn-warning-solid:focus-visible,
+  .btn-danger:focus-visible,
+  .btn-danger-outline:focus-visible,
+  .btn-danger-ghost:focus-visible {
+    outline: 2px solid #6f80ee;
+    outline-offset: 1px;
+  }
+
+  .btn-xs {
+    @apply px-2 py-1 text-xs rounded;
+  }
+
+  /* ---- 分段控制器：替代一组同权重的按钮（按月/按年/累计、性质切换等） ---- */
+  .seg {
+    @apply inline-flex items-center p-0.5 rounded-md;
+    background: var(--color-surface-sunken);
+    border: 1px solid var(--color-border);
+  }
+  .seg-item {
+    @apply px-2.5 py-1 rounded text-[13px] leading-5 font-medium whitespace-nowrap
+           transition-colors duration-150 cursor-pointer select-none;
+    color: var(--color-muted);
+  }
+  .seg-item:hover {
+    color: var(--color-text);
+  }
+  .seg-item-active {
+    background: var(--color-surface);
+    color: var(--color-primary);
+    box-shadow: 0 1px 2px rgba(16, 20, 26, 0.08);
+  }
+
+  /* ---- 状态胶囊：只表达状态，不与按钮抢视觉 ---- */
+  .pill {
+    @apply inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap;
+    border: 1px solid transparent;
+  }
+  .pill-neutral { background: #eff1f5; color: #565e6b; border-color: #e3e6ec; }
+  .pill-primary { background: var(--color-primary-soft); color: var(--color-primary); border-color: var(--color-primary-border); }
+  .pill-success { background: var(--color-success-soft); color: var(--color-success); border-color: var(--color-success-border); }
+  .pill-warning { background: var(--color-warning-soft); color: #8a5218; border-color: var(--color-warning-border); }
+  .pill-danger { background: var(--color-danger-soft); color: var(--color-danger); border-color: var(--color-danger-border); }
+  .pill-info { background: var(--color-info-soft); color: var(--color-info); border-color: var(--color-info-border); }
+
+  /* 区块标题：去掉左侧渐变竖条，改为小号大写标签，更安静 */
   .section-title {
-    @apply flex items-center gap-3 text-lg font-semibold text-gray-800;
+    @apply text-[13px] font-semibold;
+    color: var(--color-text);
   }
-  .section-title::before {
-    content: '';
-    @apply block w-1 h-5 bg-blue-500 rounded-full;
+  .section-label {
+    @apply text-[11px] font-semibold uppercase tracking-wider;
+    color: var(--color-faint);
   }
 
-  .day-badge {
-    @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-medium;
+  /* 提示条：统一一种样式，靠左侧色条区分语义 */
+  .notice {
+    @apply flex items-start gap-2 px-3 py-2 rounded-md text-xs leading-relaxed mb-3;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-sunken);
+    color: var(--color-text-secondary);
   }
-  .day-badge-workday { @apply bg-gray-100 text-gray-600; }
-  .day-badge-weekend { @apply bg-blue-100 text-blue-700; }
-  .day-badge-holiday { @apply bg-red-100 text-red-600; }
-  .day-badge-vacation { @apply bg-orange-100 text-orange-600; }
+  .notice-warning { background: var(--color-warning-soft); border-color: var(--color-warning-border); color: #71431a; }
+  .notice-danger { background: var(--color-danger-soft); border-color: var(--color-danger-border); color: #7e272d; }
+  .notice-success { background: var(--color-success-soft); border-color: var(--color-success-border); color: #1a4f3b; }
+  .notice-info { background: var(--color-info-soft); border-color: var(--color-info-border); color: #274065; }
+
+  /* 指标：数字大、单位小、标签更轻 */
+  .metric {
+    @apply flex flex-col justify-between px-3.5 py-3 bg-white rounded-lg;
+    border: 1px solid var(--color-border);
+  }
+  .metric-label { @apply text-xs; color: var(--color-muted); }
+  .metric-value { @apply text-2xl font-semibold num leading-tight mt-1; color: var(--color-text); }
+  .metric-sub { @apply text-[11px] mt-1; color: var(--color-faint); }
+
+  /* ---- 日期性质徽标：四个性质靠「底色 + 文字色」区分，不用边框 ---- */
+  .day-badge {
+    @apply inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap;
+  }
+  .day-badge-workday { background: #eff1f5; color: #565e6b; }
+  .day-badge-weekend { background: #eff5fb; color: #335c96; }
+  .day-badge-holiday { background: #fdf2f2; color: #b6333a; }
+  .day-badge-vacation { background: #fdf8ee; color: #ad6c1a; }
+
+  /* ---- 日历：紧凑网格。行高固定，格子之间用 1px 细线而不是大间隙 ---- */
+  .cal {
+    @apply bg-white rounded-lg overflow-hidden;
+    border: 1px solid var(--color-border);
+  }
+  .cal-head {
+    @apply grid grid-cols-7;
+    background: var(--color-surface-sunken);
+    border-bottom: 1px solid var(--color-border);
+  }
+  .cal-head-cell {
+    @apply py-1.5 text-center text-[11px] font-medium;
+    color: var(--color-muted);
+  }
+  .cal-grid {
+    @apply grid grid-cols-7;
+    gap: 1px;
+    background: var(--color-border);
+  }
+  .cal-cell {
+    @apply bg-white relative transition-colors duration-100;
+    min-height: 46px;
+  }
+  .cal-cell-out {
+    background: #fafbfc;
+  }
 }
 
-/* 滚动条样式 */
+/* 排班日历格子底色：按日期性质极浅着色（工作日保持白底），
+   让法定节假日（浅红）、周末值班日（浅蓝）、调休补班（浅琥珀）一眼可辨 */
+.cal-cell.cal-cell-weekend { background: #f5f9ff; }
+.cal-cell.cal-cell-holiday { background: #fff7f6; }
+.cal-cell.cal-cell-vacation { background: #fffcf2; }
+
+/* 语义色面与条线色标：放在 @layer 之外，避免动态拼接的类名被 Tailwind 当作未使用而裁掉 */
+.surface-brand { background: var(--color-primary-soft); border-color: var(--color-primary-border); color: var(--color-primary-hover); }
+.surface-success { background: var(--color-success-soft); border-color: var(--color-success-border); color: #1a4f3b; }
+.surface-warning { background: var(--color-warning-soft); border-color: var(--color-warning-border); color: #71431a; }
+.surface-danger { background: var(--color-danger-soft); border-color: var(--color-danger-border); color: #7e272d; }
+.surface-info { background: var(--color-info-soft); border-color: var(--color-info-border); color: #274065; }
+
+/* 条线色标：六条线各一个稳定色相，色相之间拉开距离，浅底 + 深字保证可读
+   【约定】条线色不得使用琥珀/橙黄：琥珀在本系统里专表「未安排 / 警示」，
+   覆盖网格中「未安排」默认态正是琥珀虚线，条线若也用琥珀会与它无法区分。 */
+.track-dot-0 { background: #3f4bd0; }
+.track-chip-0 { background: #eef1fe; color: #333ca8; border-color: #c2cbfb; }
+.track-solid-0 { background: #3f4bd0; color: #fff; border-color: #3f4bd0; }
+.track-dot-1 { background: #335c96; }
+.track-chip-1 { background: #eff5fb; color: #2b4b7a; border-color: #bcd3ec; }
+.track-solid-1 { background: #335c96; color: #fff; border-color: #335c96; }
+.track-dot-2 { background: #7a3f9c; }
+.track-chip-2 { background: #f6f0fa; color: #5d2f78; border-color: #e2cdee; }
+.track-solid-2 { background: #7a3f9c; color: #fff; border-color: #7a3f9c; }
+.track-dot-3 { background: #b6333a; }
+.track-chip-3 { background: #fdf2f2; color: #972a31; border-color: #f6cbcb; }
+.track-solid-3 { background: #b6333a; color: #fff; border-color: #b6333a; }
+.track-dot-4 { background: #217b57; }
+.track-chip-4 { background: #eefaf4; color: #1c6247; border-color: #b0e4cb; }
+.track-solid-4 { background: #217b57; color: #fff; border-color: #217b57; }
+.track-dot-5 { background: #0f7a8a; }
+.track-chip-5 { background: #eef8f9; color: #0b5c68; border-color: #b7dde3; }
+.track-solid-5 { background: #0f7a8a; color: #fff; border-color: #0f7a8a; }
+
+/* ================= Element Plus 组件细节 ================= */
+.el-button--primary {
+  --el-button-hover-bg-color: var(--color-primary-hover);
+  --el-button-hover-border-color: var(--color-primary-hover);
+  --el-button-active-bg-color: #2b3286;
+  --el-button-active-border-color: #2b3286;
+  --el-button-disabled-bg-color: #9aa8f6;
+  --el-button-disabled-border-color: #9aa8f6;
+}
+.el-dialog {
+  border: 1px solid var(--color-border);
+  box-shadow: 0 24px 64px -24px rgba(16, 20, 26, 0.35);
+}
+.el-dialog__header {
+  padding-bottom: 12px !important;
+  margin-right: 0 !important;
+  border-bottom: 1px solid var(--color-border);
+}
+.el-dialog__title {
+  font-size: 15px !important;
+  font-weight: 600 !important;
+  color: var(--color-text) !important;
+}
+.el-dialog__body {
+  padding-top: 16px !important;
+}
+.el-dialog__footer {
+  padding-top: 12px !important;
+  border-top: 1px solid var(--color-border);
+}
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused,
+.el-textarea__inner:focus {
+  box-shadow: 0 0 0 1px var(--color-primary) inset, 0 0 0 3px rgba(63, 75, 208, 0.12) !important;
+}
+
+/* 表格：表头更轻、行更矮、悬停极淡 */
+.el-table {
+  --el-table-header-bg-color: #f7f8fa;
+  --el-table-row-hover-bg-color: #fafbfc;
+  --el-table-border-color: #eff1f5;
+  --el-table-text-color: #3f4652;
+  --el-table-header-text-color: #6f7785;
+  font-size: 13px;
+}
+.el-table .el-table__header-wrapper th {
+  background-color: #f7f8fa !important;
+  color: #6f7785;
+  font-weight: 600;
+  font-size: 12px;
+}
+.el-table .cell {
+  line-height: 1.5;
+}
+.el-table--small .el-table__cell {
+  padding: 6px 0;
+}
+.el-table__inner-wrapper::before {
+  display: none;
+}
+
+/* 表单标签更轻 */
+.el-form-item__label {
+  color: var(--color-text-secondary) !important;
+  font-size: 13px !important;
+}
+
+/* Tabs：细线 + 靛蓝下划线 */
+.el-tabs__item {
+  font-size: 13px !important;
+  color: var(--color-muted);
+}
+.el-tabs__item.is-active {
+  color: var(--color-primary) !important;
+  font-weight: 600;
+}
+.el-tabs__active-bar {
+  background-color: var(--color-primary) !important;
+  height: 2px !important;
+}
+.el-tabs__nav-wrap::after {
+  height: 1px !important;
+  background-color: var(--color-border) !important;
+}
+
+/* 滚动条 */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #c0c4cc;
-  border-radius: 4px;
+  background: #cfd4dd;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #909399;
+  background: #a2a9b6;
+  border: 3px solid transparent;
+  background-clip: content-box;
 }
 
-.el-table .el-table__header-wrapper th {
-  background-color: #f5f7fa !important;
+/* 规则编辑弹窗的覆盖网格下拉：融入单元格底色，让归属条线的颜色一眼可见 */
+.draft-cell-select .el-select__wrapper {
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 0 2px;
+  min-height: 24px;
+  color: inherit;
 }
-
-/* FullCalendar 主题适配 */
-.fc {
-  font-family: 'Plus Jakarta Sans', 'Noto Sans SC', sans-serif;
+.draft-cell-select .el-select__selected-item {
+  color: inherit;
+  font-weight: 500;
 }
-.fc .fc-toolbar-title {
-  font-family: 'Fraunces', 'Noto Serif SC', serif;
-  font-size: 1.5rem !important;
-  font-weight: 600;
+.draft-cell-select .el-select__caret {
+  color: var(--color-muted);
 }
-.fc .fc-button-primary {
-  background-color: #409eff !important;
-  border-color: #409eff !important;
-}
-.fc .fc-button-primary:not(:disabled).fc-button-active,
-.fc .fc-button-primary:not(:disabled):active {
-  background-color: #337ecc !important;
-  border-color: #337ecc !important;
-}
-
-/* 路由切换动画 */
-.fade-slide-enter-active,
-.fade-slide-leave-active {
-  transition: all 0.2s ease;
-}
-.fade-slide-enter-from {
-  opacity: 0;
-  transform: translateY(8px);
-}
-.fade-slide-leave-to {
-  opacity: 0;
-  transform: translateY(-8px);
+/* 未安排（空值）时占位文案按「未安排」展示，琥珀色与边框/图钉一致 */
+.draft-cell-select .el-select__placeholder {
+  color: #8a5218;
 }
 
 /* 排班日历每日选择框的下拉层级 */
@@ -139,4 +603,60 @@
 .schedule-day-popper.el-select__popper {
   animation: none !important;
   transition: none !important;
+}
+
+/* 路由切换动画：更短、更轻 */
+.fade-slide-enter-active,
+.fade-slide-leave-active {
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.fade-slide-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+.fade-slide-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* 个人查询人员下拉：一行放下姓名 + 组名 + 状态 + 整合说明，避免被输入框宽度挤窄 */
+.person-select-popper {
+  min-width: 340px !important;
+}
+.person-select-popper .el-select-dropdown__item {
+  padding: 0 10px;
+}
+
+/* 组顺序批量调整弹窗：序号输入框 + 行内移动按钮 */
+.order-num-input {
+  width: 52px;
+}
+.order-num-input .el-input__wrapper {
+  padding: 0 4px;
+}
+.order-num-input .el-input__inner {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.row-move-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border);
+  background: #fff;
+  color: var(--color-muted);
+  font-size: 12px;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.row-move-btn:hover:not(:disabled) {
+  background: var(--color-surface-sunken);
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+.row-move-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }

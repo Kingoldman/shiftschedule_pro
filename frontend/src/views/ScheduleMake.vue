@@ -1,23 +1,59 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import dayjs from 'dayjs'
 import * as XLSX from 'xlsx'
 import { dayApi } from '@/api/day'
 import { scheduleApi } from '@/api/schedule'
+import { trackApi } from '@/api/staff'
 import { useAuthStore } from '@/stores/auth'
 import { useStaffStore } from '@/stores/staff'
 import { parseDateStr } from '@/utils/format'
+import { DAY_TYPE_META, dayTypeLabel } from '@/utils/dayTypes'
+import { trackColor } from '@/utils/trackPalette'
+import StepUpDialog from '@/components/StepUpDialog.vue'
 
 const authStore = useAuthStore()
 const staffStore = useStaffStore()
-const canEdit = computed(() => authStore.isLoggedIn)
+const router = useRouter()
+// 仅管理员可编辑：未登录访客、已登录的员工账号都只能查看（写接口后端会返回 401/403）
+// 注意 authStore.role 在未登录时默认返回 'admin'，所以必须同时判断 isLoggedIn
+const canEdit = computed(() => authStore.canEdit)
 
 const currentMonth = ref(dayjs())
+// 最早有数据的月份（YYYY-MM），由后端按已保存排班/最早日期配置动态计算，不在前端写死
+const earliestMonth = ref('')
 const monthPickerValue = computed({
   get: () => currentMonth.value.toDate(),
-  set: (d) => { if (d) currentMonth.value = dayjs(d) }
+  set: (d) => {
+    if (!d) return
+    const picked = dayjs(d)
+    if (earliestMonth.value && picked.format('YYYY-MM') < earliestMonth.value) {
+      ElMessage.warning(`最早只能查看 ${earliestMonth.value} 及之后的月份`)
+      return
+    }
+    currentMonth.value = picked
+  }
 })
+const isAtEarliestMonth = computed(
+  () => !!earliestMonth.value && currentMonth.value.format('YYYY-MM') <= earliestMonth.value
+)
+function isDisabledMonth(d) {
+  if (!earliestMonth.value) return false
+  return dayjs(d).format('YYYY-MM') < earliestMonth.value
+}
+async function loadMonthBounds() {
+  try {
+    const res = await scheduleApi.monthBounds()
+    earliestMonth.value = res?.earliest_month || ''
+    if (earliestMonth.value && currentMonth.value.format('YYYY-MM') < earliestMonth.value) {
+      currentMonth.value = dayjs(earliestMonth.value + '-01')
+    }
+  } catch {
+    earliestMonth.value = ''
+  }
+}
 const groups = ref([])
 const groupMembers = ref({})
 const days = ref([])
@@ -54,7 +90,178 @@ function saveCacheMap(map) {
 }
 
 const startGroupId = ref(null)
-const dayTypeFilter = ref(['workday', 'weekend', 'holiday', 'vacation'])
+
+// ===== 规则版本（按生效月动态读取，前端不硬编码规则信息） =====
+// rules：全部规则版本（含条线、负责日期性质）；trackStarts：条线规则每条线选定的起始组
+const rules = ref([])
+const trackStarts = ref({})
+// 当前预览实际使用的起始组快照：用于判断用户是否改了起始组但还没重新生成预览
+const previewStarts = ref({})
+const needsManualTrack = ref(false)
+// 起始组变更后必须重新生成预览，避免直接保存旧预览导致顺序与所选起始组不一致
+const startSelectionChanged = computed(() => {
+  if (!isTrackRule.value) return false
+  const tracks = requiredTracks.value || []
+  return tracks.some((t) => (trackStarts.value[t.id] ?? null) !== (previewStarts.value[t.id] ?? null))
+})
+
+function normalizeRulePlan(r) {
+  const plan = {}
+  if (r?.coverage_plan && typeof r.coverage_plan === 'object') {
+    for (const dt of DAY_TYPE_META) {
+      plan[dt.value] = {}
+      const cells = r.coverage_plan[dt.value]
+      if (!cells || typeof cells !== 'object') continue
+      for (const [code, val] of Object.entries(cells)) {
+        if (val === 'off' || Number.isInteger(val)) plan[dt.value][code] = val
+      }
+    }
+    return plan
+  }
+  // 兼容旧响应：从条线 coverages 派生计划（与后端迁移同口径）
+  for (const dt of DAY_TYPE_META) plan[dt.value] = {}
+  if (r?.kind === 'track_based') {
+    for (const t of r.tracks || []) {
+      for (const [dt, codes] of Object.entries(t.coverages || {})) {
+        if (!plan[dt]) plan[dt] = {}
+        for (const code of codes || []) {
+          if (!(code in plan[dt])) plan[dt][code] = t.id
+        }
+      }
+    }
+  }
+  return plan
+}
+
+async function loadRules() {
+  try {
+    const list = await trackApi.listRules()
+    rules.value = (list || []).map((r) => {
+      const tracks = (r.tracks || []).map((t) => ({
+        ...t,
+        coverages: t.coverages || {},
+        groups: t.groups || [],
+      }))
+      const normalized = { ...r, tracks }
+      return {
+        ...normalized,
+        slots: (r.slots || []).map((s) => ({ code: s.code, name: s.name })),
+        coverage_plan: normalizeRulePlan(normalized),
+        coverage_warnings: Array.isArray(r.coverage_warnings) ? r.coverage_warnings : [],
+      }
+    })
+  } catch {
+    rules.value = []
+  }
+}
+
+// 当前月份适用的规则版本：生效月不晚于当前月的最近版本（与后端一致）
+const applicableRule = computed(() => {
+  if (!rules.value.length) return null
+  const y = currentMonth.value.year()
+  const m = currentMonth.value.month() + 1
+  const key = `${y}-${String(m).padStart(2, '0')}`
+  const sorted = [...rules.value].sort((a, b) => {
+    if (a.effective_from !== b.effective_from) return a.effective_from < b.effective_from ? -1 : 1
+    return a.id - b.id
+  })
+  let found = sorted[0]
+  for (const r of sorted) {
+    if (r.effective_from <= key) found = r
+  }
+  return found
+})
+
+const isTrackRule = computed(() => applicableRule.value?.kind === 'track_based')
+
+
+function trackHasCoverage(t) {
+  return Object.values(t?.coverages || {}).some((codes) => Array.isArray(codes) && codes.length > 0)
+}
+
+// 当前规则版本中真正参与值班的条线（覆盖矩阵至少有一个时段）
+const requiredTracks = computed(() =>
+  (applicableRule.value?.tracks || []).filter(trackHasCoverage)
+)
+
+// 条线负责范围提示：按日期性质展示「全天」或各时段名称
+function trackCoverageHint(t) {
+  const rule = applicableRule.value
+  const slots = rule?.slots || []
+  const allCodes = slots.map((s) => s.code)
+  const slotNames = Object.fromEntries(slots.map((s) => [s.code, s.name]))
+  const cov = t.coverages || {}
+  const parts = []
+  for (const dt of DAY_TYPE_META) {
+    const codes = cov[dt.value] || []
+    if (!codes.length) continue
+    const ordered = allCodes.filter((c) => codes.includes(c))
+    const full = allCodes.length > 0 && ordered.length === allCodes.length
+    const label = full ? '全天' : ordered.map((c) => slotNames[c] || c).join('+')
+    parts.push(`${dt.label}·${label}`)
+  }
+  return parts.length ? `（${parts.join('，')}）` : '（未分配负责范围）'
+}
+
+// 读取覆盖计划某格归属条线：条线ID / "off"（无需值班）/ null（未安排或引用失效）
+function planValue(rule, dayType, slotCode) {
+  return rule?.coverage_plan?.[dayType]?.[slotCode]
+}
+
+function rulePlanOwner(rule, dayType, slotCode) {
+  const val = planValue(rule, dayType, slotCode)
+  if (!Number.isInteger(val)) return null
+  return (rule?.tracks || []).find((t) => t.id === val) || null
+}
+
+// 某日期性质下真正需要值班的时段（已归属有效条线；off/未安排被跳过）
+function plannedSlotsForDayType(dayType, rule = applicableRule.value) {
+  if (!rule || rule.kind !== 'track_based') return []
+  const result = []
+  for (const slot of rule.slots || []) {
+    const owner = rulePlanOwner(rule, dayType, slot.code)
+    if (owner) result.push({ slot, track: owner })
+  }
+  return result
+}
+
+// 未安排只做提醒，不阻止保存与生成
+const ruleCoverageWarnings = computed(() => {
+  const rule = applicableRule.value
+  if (!rule || rule.kind !== 'track_based') return []
+  if (Array.isArray(rule.coverage_warnings) && rule.coverage_warnings.length) {
+    return rule.coverage_warnings
+  }
+  const warnings = []
+  for (const dt of DAY_TYPE_META) {
+    for (const slot of rule.slots || []) {
+      const val = planValue(rule, dt.value, slot.code)
+      if (val === 'off') continue
+      if (rulePlanOwner(rule, dt.value, slot.code)) continue
+      warnings.push({
+        day_type: dt.value,
+        day_type_label: dt.label,
+        slot_code: slot.code,
+        slot_name: slot.name,
+        message: `${dt.label} · ${slot.name} 未安排（生成时留空）`,
+      })
+    }
+  }
+  return warnings
+})
+
+function groupMemberCount(gid) {
+  return staffStore.employees.filter((e) => e.group_id === gid && e.state === 1).length
+}
+
+// 旧单线规则已锁定的记录永久封印（损坏解封的除外：未锁定即可重排）
+const isSealed = computed(() => {
+  const s = savedSchedule.value
+  if (!s) return false
+  const rule = rules.value.find((r) => r.code === s.rule_version)
+  if (rule) return rule.kind !== 'track_based' && !!s.locked
+  return !isTrackRule.value && !!s.locked
+})
 
 // ===== 快照（冻结）组信息 =====
 // 排班保存时会把当时的组名、排序、组内人员一并存进 group_snapshot。
@@ -127,18 +334,62 @@ function restoreStartGroup() {
   startGroupId.value = gid
 }
 
-const dayTypeOptions = [
-  { value: 'workday', label: '工作日', color: 'bg-gray-100 text-gray-600' },
-  { value: 'weekend', label: '周末', color: 'bg-blue-100 text-blue-700' },
-  { value: 'holiday', label: '节假日', color: 'bg-red-100 text-red-600' },
-  { value: 'vacation', label: '调休补班', color: 'bg-orange-100 text-orange-600' },
-]
+// 条线规则已保存月份：用当月每条线第一个值班项的组还原起始组，
+// 让起始组下拉在锁定/解锁后都能准确回显（而不是显示占位符）
+function restoreTrackStartsFromSaved() {
+  if (!isTrackRule.value || !savedSchedule.value) return
+  const items = savedSchedule.value.schedule_json || []
+  const next = {}
+  for (const t of requiredTracks.value) {
+    const first = items.find((x) => x.track_id === t.id)
+    next[t.id] = first?.group_id ?? null
+  }
+  trackStarts.value = next
+  previewStarts.value = { ...next }
+}
 
-const canModify = computed(() => canEdit.value && !isLocked.value)
+const dayTypeOptions = DAY_TYPE_META
+
+// 已封印历史月份：默认只读；管理员完成二次验证后仅本次可临时修改（导入/手动调整 + 保存）
+const sealedStepUpVisible = ref(false)
+const sealedEditAllowed = ref(false)
+const sealedEditToken = ref('')
+
+function openSealedStepUp() {
+  if (!canEdit.value || !isSealed.value) return
+  sealedStepUpVisible.value = true
+}
+
+function onSealedStepUpVerified(payload) {
+  sealedEditToken.value = payload.token
+  sealedEditAllowed.value = true
+  ElMessage.success('二次验证通过：本次可临时修改并保存一次，保存后自动恢复封印')
+}
+
+function resetSealedEdit() {
+  sealedEditAllowed.value = false
+  sealedEditToken.value = ''
+}
+
+async function exitSealedEdit() {
+  if (hasChange.value) {
+    try {
+      await ElMessageBox.confirm('放弃本次临时修改的未保存改动？', '退出临时修改', { type: 'warning' })
+    } catch {
+      return
+    }
+  }
+  resetSealedEdit()
+  await loadData(true)
+}
+
+const canModify = computed(() => canEdit.value && (!isLocked.value || (isSealed.value && sealedEditAllowed.value)))
 
 async function loadData(forceRefresh = false) {
   loading.value = true
   hasChange.value = false
+  previewStarts.value = {}
+  if (!forceRefresh) trackStarts.value = {}
   try {
     const y = currentMonth.value.year()
     const m = currentMonth.value.month() + 1
@@ -164,6 +415,7 @@ async function loadData(forceRefresh = false) {
             await autoPreviewSchedule(y, m)
           }
           restoreStartGroup()
+          restoreTrackStartsFromSaved()
           return
         }
         // 缓存过期，清除旧条目
@@ -189,6 +441,7 @@ async function loadData(forceRefresh = false) {
       await autoPreviewSchedule(y, m)
     }
     restoreStartGroup()
+    restoreTrackStartsFromSaved()
 
     const cacheMap = getCacheMap()
     cacheMap.set(cacheKey, { days: d, savedSchedule: s, ts: Date.now() })
@@ -201,13 +454,28 @@ async function loadData(forceRefresh = false) {
 async function autoPreviewSchedule(year, month) {
   if (groups.value.length === 0) {
     schedule.value = []
+    previewStarts.value = {}
+    needsManualTrack.value = false
     return
   }
   try {
     const result = await scheduleApi.autoPreview(year, month)
-    schedule.value = result.schedule || []
-    if (result.start_group_id) {
-      startGroupId.value = result.start_group_id
+    if ('needs_manual' in result) {
+      // 条线规则预览：needs_manual=true 表示游标无法续接/线未配置，
+      // 需要用户为每条线手动选起始组后点「生成排班」
+      trackStarts.value = {}
+      for (const t of requiredTracks.value) {
+        trackStarts.value[t.id] = result.track_starts?.[t.id] ?? null
+      }
+      previewStarts.value = { ...trackStarts.value }
+      needsManualTrack.value = result.needs_manual
+      schedule.value = result.needs_manual ? [] : (result.schedule || [])
+    } else {
+      needsManualTrack.value = false
+      schedule.value = result.schedule || []
+      if (result.start_group_id) {
+        startGroupId.value = result.start_group_id
+      }
     }
     hasChange.value = false
   } catch {
@@ -215,10 +483,18 @@ async function autoPreviewSchedule(year, month) {
   }
 }
 
-onMounted(loadData)
+onMounted(async () => {
+  await loadRules()
+  await loadMonthBounds()
+  await loadData()
+})
 // 注意：不能直接 watch(currentMonth, loadData)，因为 watch 回调签名是 (newVal, oldVal)，
 // loadData 的 forceRefresh 参数会被误传为 dayjs 对象（truthy），导致缓存逻辑被跳过
-watch(currentMonth, () => loadData())
+watch(currentMonth, () => {
+  // 切换月份即放弃未使用的二次验证授权，凭证不跨月使用
+  resetSealedEdit()
+  loadData()
+})
 
 // 对比当前组/人员与快照的差异
 function detectSnapshotDiff() {
@@ -280,12 +556,38 @@ async function generateSchedule() {
     ElMessage.warning('排班已锁定，请先解锁')
     return
   }
-  if (!startGroupId.value) {
-    ElMessage.warning('请选择起始组')
+  if (isSealed.value) {
+    ElMessage.warning('旧规则排班已永久锁定，不能重新生成')
     return
   }
   if (groups.value.length === 0) {
     ElMessage.warning('请先到「人员管理」创建值班组')
+    return
+  }
+  if (isTrackRule.value) {
+    // 覆盖计划允许部分安排/无需值班：未安排只提醒，不阻止生成
+    const rule = applicableRule.value
+    if (!rule?.slots?.length) {
+      ElMessage.warning('规则版本未配置班次时段，请到「排班规则」页面配置')
+      return
+    }
+    const lines = requiredTracks.value
+    if (lines.length === 0) {
+      ElMessage.info('当前规则的覆盖网格中没有归属条线的时段（均为无需值班或未安排），本月无需生成排班')
+      return
+    }
+    const noGroups = lines.filter((t) => !t.groups?.length)
+    if (noGroups.length > 0) {
+      ElMessage.warning(`以下条线尚未选择组：${noGroups.map((t) => t.name).join('、')}`)
+      return
+    }
+    const missing = lines.filter((t) => !trackStarts.value[t.id])
+    if (missing.length > 0) {
+      ElMessage.warning(`请为以下条线选择起始组：${missing.map((t) => t.name).join('、')}`)
+      return
+    }
+  } else if (!startGroupId.value) {
+    ElMessage.warning('请选择起始组')
     return
   }
 
@@ -301,6 +603,7 @@ async function generateSchedule() {
   }
 
   // 第二步：检查空组并提示（空组会自动跳过，但仍需告知用户）
+  // 条线规则下空组由后端在各条线序列内自动跳过，同样提示
   const nonEmptyGroups = groups.value.filter(g => {
     const members = groupMembers.value[g.id] || []
     return members.length > 0
@@ -321,8 +624,8 @@ async function generateSchedule() {
     } catch {
       return
     }
-    // 如果起始组是空组，自动切换到第一个非空组
-    if (emptyGroups.some(g => g.id === startGroupId.value)) {
+    // 如果起始组是空组，自动切换到第一个非空组（仅旧单线规则）
+    if (!isTrackRule.value && emptyGroups.some(g => g.id === startGroupId.value)) {
       if (nonEmptyGroups.length > 0) {
         startGroupId.value = nonEmptyGroups[0].id
       } else {
@@ -337,9 +640,8 @@ async function generateSchedule() {
     return
   }
 
-  const toArrange = days.value
-    .filter((d) => dayTypeFilter.value.includes(d.day_type))
-    .map((d) => dayjs(d.date).format('YYYY-MM-DD'))
+  // 始终按整月全部日期生成（不再按日期性质筛选部分日期）
+  const toArrange = days.value.map((d) => dayjs(d.date).format('YYYY-MM-DD'))
   if (toArrange.length === 0) {
     ElMessage.warning('当前月份没有可排班的日期')
     return
@@ -347,27 +649,25 @@ async function generateSchedule() {
   try {
     const y = currentMonth.value.year()
     const m = currentMonth.value.month() + 1
-    const result = await scheduleApi.generate({
+    const payload = {
       year: y, month: m,
-      start_group_id: startGroupId.value,
       start_date: toArrange[0],
       days: toArrange,
-    })
-    // 关键：后端只返回"本次勾选的日期性质"对应的排班。
-    // 若直接用它整体覆盖，那些没被勾选的日期（例如只重排工作日时，周末）
-    // 的既有排班就会被静默清除，而保存是整月覆盖的，数据一去不回。
-    // 因此这里保留未参与本次生成的日期，合并后按日期排序。
-    const generatedDates = new Set(result.schedule.map((x) => x.date))
-    const kept = schedule.value.filter((x) => !generatedDates.has(x.date))
-    schedule.value = [...kept, ...result.schedule].sort((a, b) =>
+    }
+    if (isTrackRule.value) {
+      payload.track_starts = { ...trackStarts.value }
+    } else {
+      payload.start_group_id = startGroupId.value
+    }
+    const result = await scheduleApi.generate(payload)
+    schedule.value = [...result.schedule].sort((a, b) =>
       a.date < b.date ? -1 : a.date > b.date ? 1 : 0
     )
+    // 记录生成预览时实际采用的起始组，之后若再改起始组需重新生成
+    previewStarts.value = { ...trackStarts.value }
+    needsManualTrack.value = false
     hasChange.value = true
-    ElMessage.success(
-      kept.length > 0
-        ? `已生成 ${result.schedule.length} 天排班预览，并保留 ${kept.length} 天未参与本次生成的排班`
-        : `已生成 ${result.schedule.length} 天排班预览`
-    )
+    ElMessage.success(`已生成 ${result.schedule.length} 天排班预览`)
   } catch (e) { console.error('操作失败:', e) }
 }
 
@@ -376,16 +676,31 @@ async function saveSchedule() {
     ElMessage.warning('请先登录')
     return
   }
-  if (isLocked.value) {
-    ElMessage.warning('排班已锁定，请先解锁')
+  const wasSealedEdit = isSealed.value && sealedEditAllowed.value
+  if (isLocked.value && !wasSealedEdit) {
+    ElMessage.warning(isSealed.value ? '旧规则排班已封印，请先点击「临时修改」完成管理员二次验证' : '排班已锁定，请先解锁')
     return
   }
-  if (schedule.value.length === 0) {
+  if (wasSealedEdit && !sealedEditToken.value) {
+    ElMessage.warning('二次验证凭证已失效，请退出后重新验证')
+    return
+  }
+  if (schedule.value.length === 0 && !(isTrackRule.value && hasChange.value)) {
     ElMessage.warning('暂无排班数据可保存')
     return
   }
+  if (isTrackRule.value && startSelectionChanged.value) {
+    ElMessage.warning('起始组已修改，请先点击「生成排班」重新生成预览后再保存')
+    return
+  }
   try {
-    await ElMessageBox.confirm('保存排班后将自动锁定，如需修改请先解锁。确认保存？', '保存确认', { type: 'warning' })
+    await ElMessageBox.confirm(
+      wasSealedEdit
+        ? '已通过管理员二次验证：保存后该月仍保持封印并写入审计，确认保存本次临时修改？'
+        : '保存排班后将自动锁定，如需修改请先解锁。确认保存？',
+      '保存确认',
+      { type: 'warning' }
+    )
     const y = currentMonth.value.year()
     const m = currentMonth.value.month() + 1
     // 带上读取时拿到的版本号：若期间被其他会话改过，后端返回 409，
@@ -394,15 +709,23 @@ async function saveSchedule() {
       year: y,
       month: m,
       schedule: schedule.value,
-      // 起始组一起保存，否则再次进入界面时无法还原
-      start_group_id: startGroupId.value,
+      // 旧单线规则起始组一起保存，否则再次进入界面时无法还原（条线规则游标由后端按数据计算）
+      start_group_id: isTrackRule.value ? null : startGroupId.value,
       expected_version: savedSchedule.value?.version ?? null,
+      // 已封印历史月份：携带一次性二次验证凭证，后端消耗后仍保持封印
+      step_up_token: wasSealedEdit ? sealedEditToken.value : null,
     })
-    // 保存后自动锁定
-    await scheduleApi.lock(y, m)
-    hasChange.value = false
-    isLocked.value = true
-    ElMessage.success('排班已保存并锁定')
+    if (wasSealedEdit) {
+      resetSealedEdit()
+      hasChange.value = false
+      ElMessage.success('已临时修改已封印排班（保持封印并写入审计）')
+    } else {
+      // 保存后自动锁定
+      await scheduleApi.lock(y, m)
+      hasChange.value = false
+      isLocked.value = true
+      ElMessage.success('排班已保存并锁定')
+    }
     const cacheKey = `${y}-${m}`
     const cacheMap = getCacheMap()
     cacheMap.delete(cacheKey)
@@ -483,20 +806,33 @@ function changeGroupForDay(item, groupId) {
   hasChange.value = true
 }
 
-function removeDay(dateStr) {
+function removeItem(item) {
   if (!canModify.value) return
-  const idx = schedule.value.findIndex((x) => x.date === dateStr)
+  const idx = schedule.value.indexOf(item)
   if (idx >= 0) {
     schedule.value.splice(idx, 1)
     hasChange.value = true
   }
 }
 
-function dayTypeLabel(t) {
-  return dayTypeOptions.find((o) => o.value === t)?.label || t
+// 时段标签：无时段字段的旧数据 / 覆盖全部时段 → 全天
+function slotLabel(item) {
+  if (!item?.slot_codes || !item.slot_codes.length) return '全天'
+  if (item.all_day) return '全天'
+  if (item.slot_names && item.slot_names.length) return item.slot_names.join('+')
+  const slots = applicableRule.value?.slots || []
+  return item.slot_codes
+    .map((code) => slots.find((s) => s.code === code)?.name || code)
+    .join('+')
 }
+function slotTitle(item) {
+  if (!item?.slot_codes || !item.slot_codes.length) return '旧数据无时段字段，按全天展示'
+  if (item.all_day && item.slot_names?.length) return `全天：${item.slot_names.join('、')}`
+  return `时段：${slotLabel(item)}`
+}
+
 function dayTypeClass(t) {
-  return dayTypeOptions.find((o) => o.value === t)?.color || ''
+  return DAY_TYPE_META.find((o) => o.value === t)?.color || ''
 }
 function groupLabel(g) {
   const members = groupMembers.value[g.id] || []
@@ -509,6 +845,41 @@ function groupOptionLabel(g) {
   const names = (g.employees || []).map((e) => e.name).join('、')
   const dead = g.fromSnapshot && !isGroupAlive(g) ? '（已撤销）' : ''
   return `第${g.order_id}组 ${names || '空组'}${dead}`
+}
+
+// 日格值班项所属条线在当前规则中的下标（无条线归属时为 -1）
+function trackIndexOf(item) {
+  if (!item?.track_id) return -1
+  return (applicableRule.value?.tracks || []).findIndex((t) => t.id === item.track_id)
+}
+
+// 日格下拉选项：条线规则的值班项只能在本条线的组轮转序列里选
+// （各线内部顺序独立，同一批人可分属多条线、序也不同）；
+// 旧单线规则、或无条线归属的旧数据回退到全局组列表，兼容性最强。
+// 统一返回 {g, seq} 包装结构（seq=null 表示无线内序号），模板按 o.g 取值。
+function dayGroupOptions(item) {
+  const wrap = (arr) => arr.map((g) => ({ g, seq: null }))
+  if (!isTrackRule.value || !item?.track_id) return wrap(displayGroups.value)
+  const track = (applicableRule.value?.tracks || []).find((t) => t.id === item.track_id)
+  if (!track || !track.groups?.length) return wrap(displayGroups.value)
+  const byId = new Map(displayGroups.value.map((g) => [g.id, g]))
+  const opts = []
+  // 选项按条线轮转顺序排列，并标注线内序号（全局组序在条线规则下不再代表轮转次序）
+  track.groups.forEach((tg, i) => {
+    const g = byId.get(tg.group_id)
+    if (g) opts.push({ g, seq: i + 1 })
+  })
+  // 当前组已不在该条线序列中（规则后来改过/组已撤销）时兜底补上，避免下拉空白
+  if (item.group_id && !opts.some((o) => o.g.id === item.group_id)) {
+    const cur = byId.get(item.group_id)
+    if (cur) opts.push({ g: cur, seq: null })
+  }
+  return opts.length ? opts : wrap(displayGroups.value)
+}
+
+function dayOptionLabel(o) {
+  const base = groupOptionLabel(o.g)
+  return o.seq ? `线内第${o.seq}位 · ${base}` : base
 }
 
 // 日历格里的组标签：只显示「第x组」（组名即成员拼接，与下面人员重复，不显示）
@@ -586,24 +957,8 @@ function exportSnapshot() {
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws1, '人员配置')
 
-  // Sheet2: 变更记录
-  const logs = snap.state_logs || []
-  if (logs.length > 0) {
-    const logTitle = `${y}年${m}月人员变更记录`
-    const logRows = logs.map(log => ({
-      '变更描述': log.employee_name,
-      '变更前状态': log.old_state === 1 ? '值班' : '不值班',
-      '变更后状态': log.new_state === 1 ? '值班' : '不值班',
-      '变更时间': log.changed_at?.substring(0, 19).replace('T', ' ') || '-',
-    }))
-    const ws2 = XLSX.utils.json_to_sheet(logRows)
-    XLSX.utils.sheet_add_aoa(ws2, [[logTitle]], { origin: 'A1' })
-    XLSX.utils.sheet_add_aoa(ws2, [Object.keys(logRows[0])], { origin: 'A2' })
-    XLSX.utils.sheet_add_json(ws2, logRows, { origin: 'A3', skipHeader: true })
-    ws2['!cols'] = [{ wch: 30 }, { wch: 12 }, { wch: 12 }, { wch: 20 }]
-    ws2['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } }]
-    XLSX.utils.book_append_sheet(wb, ws2, '变更记录')
-  }
+  // 操作日志已从快照移出：人员变动是全局时间线，由「操作日志」页统一查看，
+  // 不再随某月快照重复携带（早期版本的快照里可能仍有 state_logs，这里不再读取）。
 
   const ts = dayjs().format('YYYYMMDDHHmmss')
   XLSX.writeFile(wb, `排班快照_${y}年${m}月_${ts}.xlsx`)
@@ -611,6 +966,10 @@ function exportSnapshot() {
 }
 
 function prevMonth() {
+  if (isAtEarliestMonth.value) {
+    ElMessage.info(`已到最早有排班数据的月份（${earliestMonth.value}），不能继续往前`)
+    return
+  }
   if (hasChange.value) {
     ElMessageBox.confirm('当前有未保存的改动，切换月份将丢失。继续？', '提示', { type: 'warning' })
       .then(() => (currentMonth.value = currentMonth.value.subtract(1, 'month')))
@@ -638,6 +997,13 @@ function goToday() {
   }
 }
 
+// 日期性质 / 节假日名称：以「日期设置」为准，即使当天无需值班也能标出节假日
+const dayInfoByDate = computed(() => {
+  const m = new Map()
+  for (const d of days.value) m.set(d.date, d)
+  return m
+})
+
 const calendarCells = computed(() => {
   const start = currentMonth.value.startOf('month')
   const startDay = start.day()
@@ -645,32 +1011,106 @@ const calendarCells = computed(() => {
   const daysInMonth = currentMonth.value.daysInMonth()
   const cells = []
   for (let i = 0; i < leadingDays; i++) {
-    cells.push({ date: start.subtract(leadingDays - i, 'day'), inMonth: false, item: null })
+    cells.push({ date: start.subtract(leadingDays - i, 'day'), inMonth: false, items: [] })
   }
   for (let i = 1; i <= daysInMonth; i++) {
     const d = currentMonth.value.date(i)
     const dateStr = d.format('YYYY-MM-DD')
-    const item = schedule.value.find((x) => x.date === dateStr)
-    cells.push({ date: d, inMonth: true, item })
+    const items = schedule.value.filter((x) => x.date === dateStr)
+    const info = dayInfoByDate.value.get(dateStr)
+    cells.push({
+      date: d,
+      inMonth: true,
+      items,
+      dayType: info?.day_type || items[0]?.day_type || (d.day() === 0 || d.day() === 6 ? 'weekend' : 'workday'),
+      holidayName: info?.remark || items[0]?.holiday_name || '',
+    })
   }
   const remaining = 42 - cells.length
   for (let i = 1; i <= remaining; i++) {
-    cells.push({ date: start.add(daysInMonth + i - 1, 'day'), inMonth: false, item: null })
+    cells.push({ date: start.add(daysInMonth + i - 1, 'day'), inMonth: false, items: [] })
   }
   return cells
 })
 
+// ===== 日历格子视觉层级 =====
+// 重点让「格子本身」好扫读：
+// 1) 法定节假日 / 调休补班 / 周末 用整格极浅底色 + 日期颜色区分，一眼看到特殊日子；
+// 2) 工作日不再挂「工作日」徽标，只有节假日名（红）与调休补班（琥珀）才显示徽标；
+// 3) 条线不再用整块彩色标签，只留值班项左侧 2px 细色条 + 悬停提示，避免满屏蓝色标签。
+function cellDayType(cell) {
+  return cell.dayType || 'workday'
+}
+function cellTintClass(cell) {
+  if (!cell.inMonth) return ''
+  const t = cellDayType(cell)
+  if (t === 'holiday') return 'cal-cell-holiday'
+  if (t === 'vacation') return 'cal-cell-vacation'
+  if (t === 'weekend') return 'cal-cell-weekend'
+  return ''
+}
+function cellDateColor(cell) {
+  if (!cell.inMonth) return '#cfd4dd'
+  const t = cellDayType(cell)
+  if (t === 'holiday') return '#b6333a'
+  if (t === 'vacation') return '#ad6c1a'
+  if (t === 'weekend') return '#335c96'
+  return '#3f4652'
+}
+// 格子右上角徽标：只有特殊日子才显示，平常工作日不占位
+function cellBadgeText(cell) {
+  if (!cell.inMonth) return ''
+  const t = cellDayType(cell)
+  if (t === 'holiday') return cell.holidayName || '节假日'
+  if (t === 'vacation') return '调休补班'
+  return ''
+}
+function trackNameOf(item) {
+  const idx = trackIndexOf(item)
+  return idx >= 0 ? (applicableRule.value?.tracks?.[idx]?.name || '') : ''
+}
+// 值班项左侧细色条：用条线色标出归属，替代原来的整块彩色标签
+function itemTrackStyle(item) {
+  if (!isTrackRule.value) return {}
+  const idx = trackIndexOf(item)
+  if (idx < 0) return {}
+  return { borderLeft: `2px solid ${trackColor(idx)}` }
+}
+function itemTrackTitle(item) {
+  const parts = []
+  if (isTrackRule.value && trackNameOf(item)) parts.push(trackNameOf(item))
+  parts.push(slotLabel(item))
+  return parts.join(' · ')
+}
+// 条线图例（取规则全部条线，色号与 trackColor(idx) 对得上）
+const trackLegend = computed(() => {
+  if (!isTrackRule.value) return []
+  return (applicableRule.value?.tracks || []).map((t, idx) => ({
+    id: t.id,
+    name: t.name,
+    color: trackColor(idx),
+  }))
+})
+
 const weekDays = ['一', '二', '三', '四', '五', '六', '日']
 
+// 本月排班概览：各组分计唯一值班天数（同组同一天多条也只计 1 天）
 const stats = computed(() => {
-  const byGroup = {}
+  const groupDays = {}
   schedule.value.forEach((item) => {
-    if (item.group_id) {
-      byGroup[item.group_name] = (byGroup[item.group_name] || 0) + 1
-    }
+    if (!item.group_id) return
+    if (!groupDays[item.group_name]) groupDays[item.group_name] = new Set()
+    groupDays[item.group_name].add(item.date)
   })
+  const byGroup = {}
+  for (const [name, dates] of Object.entries(groupDays)) {
+    byGroup[name] = dates.size
+  }
   return byGroup
 })
+// 排班天数按唯一日期统计；值班项数（班次数）单独区分
+const scheduleDayCount = computed(() => new Set(schedule.value.map((x) => x.date)).size)
+const scheduleItemCount = computed(() => schedule.value.length)
 
 function exportSchedule() {
   if (!canEdit.value) {
@@ -685,26 +1125,29 @@ function exportSchedule() {
   const m = currentMonth.value.month() + 1
   const title = `${y}年${m}月值班排班表`
 
+  const headers = ['日期', '时段', '性质', '值班组', '值班人员']
   const rows = schedule.value.map(item => {
     let dayLabel = dayTypeLabel(item.day_type)
     if (item.day_type === 'holiday' && item.holiday_name) dayLabel = item.holiday_name
     return {
       '日期': item.date,
+      '时段': slotLabel(item),
       '性质': dayLabel,
       '值班组': item.group_name || '-',
       '值班人员': (item.employees || []).map(e => e.name).join('、') || '-',
     }
   })
 
-  const ws = XLSX.utils.json_to_sheet(rows)
-  // 在数据前插入标题行
-  XLSX.utils.sheet_add_aoa(ws, [[title]], { origin: 'A1' })
-  // 数据从第2行开始
-  XLSX.utils.sheet_add_aoa(ws, [Object.keys(rows[0])], { origin: 'A2' })
-  XLSX.utils.sheet_add_json(ws, rows, { origin: 'A3', skipHeader: true })
-  ws['!cols'] = [{ wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 30 }]
+  // 使用显式行数组，保证标题/表头/数据行干净且可被导入解析复用
+  const aoa = [
+    [title],
+    headers,
+    ...rows.map(r => headers.map(h => r[h] ?? '')),
+  ]
+  const ws = XLSX.utils.aoa_to_sheet(aoa)
+  ws['!cols'] = [{ wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 36 }]
   // 合并标题行
-  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } }]
+  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 4 } }]
 
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, '排班表')
@@ -723,6 +1166,19 @@ const importScheduleWarnings = ref([])
 const importScheduleParsing = ref(false)
 
 function openScheduleImportDialog() {
+  if (!canEdit.value) return
+  if (isLocked.value && !(isSealed.value && sealedEditAllowed.value)) {
+    ElMessage.warning(
+      isSealed.value
+        ? '旧规则排班已封印，请先点击「临时修改」完成管理员二次验证后再导入'
+        : '排班已锁定，请先解锁后再导入'
+    )
+    return
+  }
+  if (isSealed.value && sealedEditAllowed.value && !sealedEditToken.value) {
+    ElMessage.warning('二次验证凭证已失效，请退出临时修改后重新验证')
+    return
+  }
   importScheduleErrors.value = []
   importScheduleWarnings.value = []
   importSchedulePreview.value = []
@@ -734,6 +1190,12 @@ function downloadScheduleTemplate() {
   const m = currentMonth.value.month() + 1
   const title = `${y}年${m}月值班排班导入模板`
   const daysInMonth = currentMonth.value.daysInMonth()
+  const rule = applicableRule.value
+  const slots = isTrackRule.value ? (rule?.slots || []) : []
+  const allSlotCodes = slots.map((s) => s.code)
+  const dayTypeByDate = Object.fromEntries(
+    (days.value || []).map((d) => [dayjs(d.date).format('YYYY-MM-DD'), d.day_type])
+  )
   // 取真实组名和人员名作为示例
   const g1 = groups.value[0]
   const g2 = groups.value[1]
@@ -741,32 +1203,178 @@ function downloadScheduleTemplate() {
   const g2Name = g2?.name || '乙组'
   const g1Emps = g1 ? staffStore.employees.filter(e => e.group_id === g1.id && e.state === 1).map(e => e.name).join('、') : '张三、李四'
   const g2Emps = g2 ? staffStore.employees.filter(e => e.group_id === g2.id && e.state === 1).map(e => e.name).join('、') : '王五、赵六'
-  // 预填当月全部日期，前两行填示例数据
-  const exampleRows = []
+  const headers = ['日期', '时段', '值班组', '值班人员']
+  // 按覆盖计划生成模板行：只列出已归属条线的时段；同线多时段合并为一行（全天或 日间+夜间）
+  // 未安排/无需值班的时段不生成行；旧单线规则仍按每天一行「全天」
+  const rows = []
   for (let day = 1; day <= daysInMonth; day++) {
     const dateStr = `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-    if (day === 1) {
-      exampleRows.push({ '日期': dateStr, '值班组': g1Name, '值班人员': g1Emps || '张三、李四' })
-    } else if (day === 2) {
-      exampleRows.push({ '日期': dateStr, '值班组': g2Name, '值班人员': g2Emps || '王五、赵六' })
-    } else {
-      exampleRows.push({ '日期': dateStr, '值班组': '', '值班人员': '' })
+    if (!isTrackRule.value) {
+      rows.push([dateStr, '全天', '', ''])
+      continue
+    }
+    const dt = dayTypeByDate[dateStr] || (dayjs(dateStr).day() === 0 || dayjs(dateStr).day() === 6 ? 'weekend' : 'workday')
+    const planned = plannedSlotsForDayType(dt, rule)
+    const byTrack = new Map()
+    for (const { slot, track } of planned) {
+      if (!byTrack.has(track.id)) byTrack.set(track.id, [])
+      byTrack.get(track.id).push(slot)
+    }
+    for (const [, trackSlots] of byTrack) {
+      const codes = trackSlots.map((s) => s.code)
+      const label = allSlotCodes.length > 0 && codes.length === allSlotCodes.length
+        ? '全天'
+        : trackSlots.map((s) => s.name).join('+')
+      rows.push([dateStr, label, '', ''])
     }
   }
-  const ws = XLSX.utils.json_to_sheet(exampleRows)
-  XLSX.utils.sheet_add_aoa(ws, [[title]], { origin: 'A1' })
-  XLSX.utils.sheet_add_aoa(ws, [Object.keys(exampleRows[0])], { origin: 'A2' })
-  XLSX.utils.sheet_add_json(ws, exampleRows, { origin: 'A3', skipHeader: true })
-  ws['!cols'] = [{ wch: 14 }, { wch: 14 }, { wch: 36 }]
-  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }]
+  // 前两行填入示例数据，便于理解填写格式
+  if (rows.length > 0) {
+    rows[0][2] = g1Name
+    rows[0][3] = g1Emps || '张三、李四'
+  }
+  if (rows.length > 1) {
+    rows[1][2] = g2Name
+    rows[1][3] = g2Emps || '王五、赵六'
+  }
+  const aoa = [
+    [title],
+    headers,
+    ...rows,
+  ]
+  const ws = XLSX.utils.aoa_to_sheet(aoa)
+  ws['!cols'] = [{ wch: 14 }, { wch: 12 }, { wch: 14 }, { wch: 36 }]
+  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } }]
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, '排班表')
   XLSX.writeFile(wb, `排班导入模板_${y}年${m}月.xlsx`)
 }
 
+// 按表头识别列位置：新模板含「时段」，旧模板/旧导出文件也能兼容解析
+function resolveImportColumns(rows) {
+  let headerIdx = -1
+  for (let i = 0; i < Math.min(rows.length, 4); i++) {
+    const r = rows[i] || []
+    if (r.some((c) => String(c ?? '').trim() === '日期')) {
+      headerIdx = i
+      break
+    }
+  }
+  if (headerIdx >= 0) {
+    const h = (rows[headerIdx] || []).map((c) => String(c ?? '').trim())
+    const colDate = h.indexOf('日期')
+    const colSlot = h.indexOf('时段')
+    const colGroup = h.indexOf('值班组')
+    const colEmps = h.indexOf('值班人员')
+    return {
+      headerIdx,
+      colDate: colDate >= 0 ? colDate : 0,
+      colSlot,
+      colGroup: colGroup >= 0 ? colGroup : 1,
+      colEmps: colEmps >= 0 ? colEmps : 2,
+    }
+  }
+  // 旧模板无表头：日期、值班组、值班人员
+  return { headerIdx: -1, colDate: 0, colSlot: -1, colGroup: 1, colEmps: 2 }
+}
+
+// 解析导入行里的时段文本，并按规则覆盖计划确定归属条线：
+// - 留空 / 全天 / 日间+夜间：只取该日期性质下「已安排条线」的时段（off/未安排自动跳过）
+// - 显式填写了无需值班/未安排的时段：报错（这些时段不应有值班项）
+// - 选中的时段跨多条条线：提示按单条条线分别填写
+function parseImportSlot(rawText, dayType) {
+  const rule = applicableRule.value
+  const slots = rule?.slots || []
+  const text = String(rawText ?? '').trim()
+  if (!isTrackRule.value || !slots.length) {
+    return {
+      ok: true,
+      slot_codes: [],
+      slot_names: [],
+      all_day: true,
+      slot_label: '全天',
+      track: null,
+    }
+  }
+  const dtLabel = DAY_TYPE_META.find((d) => d.value === dayType)?.label || dayType
+  const planned = plannedSlotsForDayType(dayType, rule)
+  const plannedCodes = planned.map((p) => p.slot.code)
+  if (!plannedCodes.length) {
+    return {
+      ok: false,
+      error: `日期性质「${dtLabel}」的所有时段均为「无需值班/未安排」，无需也不能填写值班项`,
+    }
+  }
+  let selected = []
+  if (!text || text === '全天') {
+    selected = slots.filter((s) => plannedCodes.includes(s.code))
+  } else {
+    const parts = text.split(/[+＋、,，\/]/).map((x) => x.trim()).filter(Boolean)
+    if (!parts.length) {
+      return { ok: false, error: `时段"${text}"无法识别，可选时段：${planned.map((p) => p.slot.name).join('、')}、全天` }
+    }
+    for (const p of parts) {
+      const found = slots.find((s) => s.name === p || s.code === p)
+      if (!found) {
+        return { ok: false, error: `时段"${text}"无法识别，可选时段：${planned.map((p) => p.slot.name).join('、')}、全天` }
+      }
+      if (!selected.some((s) => s.code === found.code)) selected.push(found)
+    }
+    selected = slots.filter((s) => selected.some((x) => x.code === s.code))
+    const disallowed = selected.filter((s) => !plannedCodes.includes(s.code))
+    if (disallowed.length) {
+      const details = disallowed.map((s) => {
+        const val = planValue(rule, dayType, s.code)
+        return `「${s.name}」${val === 'off' ? '为无需值班' : '未安排条线'}`
+      }).join('、')
+      return {
+        ok: false,
+        error: `日期性质「${dtLabel}」的时段${details}，不能填写值班项；请留空或只填已安排条线的时段（${planned.map((p) => p.slot.name).join('、')}）`,
+      }
+    }
+  }
+  const owners = []
+  for (const s of selected) {
+    const line = rulePlanOwner(rule, dayType, s.code)
+    if (!line) {
+      return {
+        ok: false,
+        error: `日期性质「${dtLabel}」的时段「${s.name}」未归属任何条线，请先在规则配置中补全`,
+      }
+    }
+    if (!owners.some((t) => t.id === line.id)) owners.push(line)
+  }
+  if (owners.length > 1) {
+    return {
+      ok: false,
+      error: `时段"${text || '全天'}"同时涉及多条条线（${owners.map((t) => t.name).join('、')}），请按单条条线分别填写时段`,
+    }
+  }
+  const codes = selected.map((s) => s.code)
+  const names = selected.map((s) => s.name)
+  const allCodes = slots.map((s) => s.code)
+  return {
+    ok: true,
+    slot_codes: codes,
+    slot_names: names,
+    all_day: codes.length === allCodes.length,
+    slot_label: codes.length === allCodes.length ? '全天' : names.join('+'),
+    track: owners[0],
+  }
+}
+
 function handleScheduleImport(e) {
   if (!canEdit.value) {
     ElMessage.warning('请先登录')
+    return
+  }
+  if (isLocked.value && !(isSealed.value && sealedEditAllowed.value)) {
+    ElMessage.warning(
+      isSealed.value
+        ? '旧规则排班已封印，请先完成管理员二次验证后再导入'
+        : '排班已锁定，请先解锁后再导入'
+    )
+    e.target.value = ''
     return
   }
   const file = e.target.files?.[0]
@@ -787,7 +1395,13 @@ function handleScheduleImport(e) {
       const wb = XLSX.read(data, { type: 'array' })
       const ws = wb.Sheets[wb.SheetNames[0]]
       const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, dateNF: 'yyyy-mm-dd' })
-      const dataRows = rows.slice(2).filter(r => r[0] != null && String(r[0]).trim())
+      const cols = resolveImportColumns(rows)
+      const dataStartIdx = cols.headerIdx >= 0 ? cols.headerIdx + 1 : 2
+      const dataRows = []
+      for (let i = dataStartIdx; i < rows.length; i++) {
+        const r = rows[i] || []
+        if (r.some((c) => c != null && String(c).trim())) dataRows.push({ r, rowNum: i + 1 })
+      }
       const errors = []
       if (dataRows.length === 0) {
         errors.push('表格中没有数据行')
@@ -801,61 +1415,9 @@ function handleScheduleImport(e) {
       // 严格构建人员名映射（姓名 -> 员工对象）
       const empNameMap = Object.fromEntries(staffStore.employees.map(e => [e.name, e]))
 
-      // 第一遍：解析日期，检测重复
-      const parsedDates = []
-      const seenDates = new Set()
-      for (let i = 0; i < dataRows.length; i++) {
-        const r = dataRows[i]
-        const rowNum = i + 3
-        const dateStr = parseDateStr(r[0])
-        if (!dateStr) {
-          errors.push(`第${rowNum}行A列：无法识别日期"${r[0]}"，支持格式：2026-01-01、2026/1/1、2026年1月1日、20260101、Excel日期序列号等`)
-          continue
-        }
-        if (seenDates.has(dateStr)) {
-          errors.push(`第${rowNum}行A列：日期"${dateStr}"重复，同一日期不能出现多次`)
-          continue
-        }
-        seenDates.add(dateStr)
-        parsedDates.push({ row: r, rowNum, dateStr })
-      }
-      if (errors.length > 0) {
-        importScheduleErrors.value = errors
-        importSchedulePreview.value = []
-        return
-      }
-
-      // 强验证：排班导入仅支持当前月，必须包含当月全部日期
       const curY = currentMonth.value.year()
       const curM = currentMonth.value.month() + 1
       const daysInMonth = currentMonth.value.daysInMonth()
-      const outOfMonth = []
-      for (const { rowNum, dateStr } of parsedDates) {
-        const d = dayjs(dateStr)
-        if (d.year() !== curY || d.month() + 1 !== curM) {
-          outOfMonth.push(`第${rowNum}行：${dateStr}`)
-        }
-      }
-      if (outOfMonth.length > 0) {
-        errors.push(`排班导入仅支持当前月（${curY}年${curM}月），以下日期不在当月：${outOfMonth.join('、')}`)
-      }
-      // 检查当月每一天是否齐全
-      const importedDateSet = new Set(parsedDates.map(p => p.dateStr))
-      const missingDays = []
-      for (let day = 1; day <= daysInMonth; day++) {
-        const dateStr = dayjs(`${curY}-${String(curM).padStart(2, '0')}-${String(day).padStart(2, '0')}`).format('YYYY-MM-DD')
-        if (!importedDateSet.has(dateStr)) {
-          missingDays.push(dateStr)
-        }
-      }
-      if (missingDays.length > 0) {
-        errors.push(`排班导入必须包含当月全部 ${daysInMonth} 天，缺少以下日期：${missingDays.join('、')}`)
-      }
-      if (errors.length > 0) {
-        importScheduleErrors.value = errors
-        importSchedulePreview.value = []
-        return
-      }
 
       // 仅获取当前月的日期设置
       const dayInfoMap = {}
@@ -864,52 +1426,134 @@ function handleScheduleImport(e) {
         dayInfoMap[dayjs(d.date).format('YYYY-MM-DD')] = d
       }
 
-      // 第二遍：严格验证组、人员、日期
+      // 第一遍：严格验证日期、时段、组、人员，并检测日期+时段重复
       const parsed = []
-      for (const { row: r, rowNum, dateStr } of parsedDates) {
-        // 日期必须存在于日期设置中
-        const dayInfo = dayInfoMap[dateStr]
-        if (!dayInfo) {
-          errors.push(`第${rowNum}行A列：日期"${dateStr}"在日期设置中不存在，请先在日期设置中初始化该月`)
+      const seenRowKeys = new Set()
+      for (const { r, rowNum } of dataRows) {
+        const dateStr = parseDateStr(r[cols.colDate])
+        if (!dateStr) {
+          errors.push(`第${rowNum}行：无法识别日期"${r[cols.colDate]}"，支持格式：2026-01-01、2026/1/1、2026年1月1日、20260101、Excel日期序列号等`)
           continue
         }
-        // B列：值班组（严格验证，必须存在于人员管理中）
-        const gName = String(r[1] || '').trim()
+        const d = dayjs(dateStr)
+        if (d.year() !== curY || d.month() + 1 !== curM) {
+          errors.push(`第${rowNum}行：日期"${dateStr}"不在当前月（${curY}年${curM}月），排班导入仅支持当前月`)
+          continue
+        }
+        const dayInfo = dayInfoMap[dateStr]
+        if (!dayInfo) {
+          errors.push(`第${rowNum}行：日期"${dateStr}"在日期设置中不存在，请先在日期设置中初始化该月`)
+          continue
+        }
+        const gName = String(r[cols.colGroup] ?? '').trim()
         if (!gName) {
-          errors.push(`第${rowNum}行B列：值班组为空`)
+          errors.push(`第${rowNum}行：值班组为空`)
           continue
         }
         if (!groupNameMap[gName]) {
-          errors.push(`第${rowNum}行B列：值班组"${gName}"在人员管理中不存在，请先在人员管理中创建该组`)
+          errors.push(`第${rowNum}行：值班组"${gName}"在人员管理中不存在，请先在人员管理中创建该组`)
           continue
         }
-        // C列：值班人员（严格验证，必须存在于人员管理中）
-        const empList = String(r[2] || '').split(/[、,，]/).map(n => n.trim()).filter(Boolean)
+        const empRaw = cols.colEmps >= 0 ? r[cols.colEmps] : ''
+        const empList = String(empRaw || '').split(/[、,，]/).map(n => n.trim()).filter(Boolean)
         if (empList.length === 0) {
-          errors.push(`第${rowNum}行C列：值班人员为空`)
+          errors.push(`第${rowNum}行：值班人员为空`)
           continue
         }
         let hasEmpError = false
         for (const n of empList) {
           if (!empNameMap[n]) {
-            errors.push(`第${rowNum}行C列：值班人员"${n}"在人员管理中不存在，请先在人员管理中创建该员工`)
+            errors.push(`第${rowNum}行：值班人员"${n}"在人员管理中不存在，请先在人员管理中创建该员工`)
             hasEmpError = true
           }
         }
         if (hasEmpError) continue
-        // 日期性质从日期设置获取
-        const dayType = dayInfo.day_type
-        const holidayName = dayInfo.day_type === 'holiday' ? (dayInfo.remark || null) : null
-        const groupId = groupNameMap[gName].id
 
+        const dayType = dayInfo.day_type
+        const holidayName = dayType === 'holiday' ? (dayInfo.remark || null) : null
+        const slotRaw = cols.colSlot >= 0 ? r[cols.colSlot] : ''
+        const slotRes = parseImportSlot(slotRaw, dayType)
+        if (!slotRes.ok) {
+          errors.push(`第${rowNum}行：${slotRes.error}`)
+          continue
+        }
+        const rowKey = `${dateStr}|${(slotRes.slot_codes || []).join(',')}`
+        if (seenRowKeys.has(rowKey)) {
+          errors.push(`第${rowNum}行：日期"${dateStr}"的时段"${slotRes.slot_label}"重复，同一日期同一时段只能出现一次`)
+          continue
+        }
+        seenRowKeys.add(rowKey)
         parsed.push({
           date: dateStr,
           day_type: dayType,
           holiday_name: holidayName,
-          group_id: groupId,
+          group_id: groupNameMap[gName].id,
           group_name: gName,
           employees: empList.map((name, idx) => ({ id: empNameMap[name].id, name, order_id: idx + 1 })),
+          slot_codes: slotRes.slot_codes,
+          slot_names: slotRes.slot_names,
+          all_day: slotRes.all_day,
+          slot_label: slotRes.slot_label,
+          track_id: slotRes.track?.id ?? null,
+          track_name: slotRes.track?.name ?? null,
         })
+      }
+
+      if (errors.length > 0) {
+        importScheduleErrors.value = errors
+        importSchedulePreview.value = []
+        return
+      }
+
+      const byDate = new Map()
+      for (const item of parsed) {
+        if (!byDate.has(item.date)) byDate.set(item.date, [])
+        byDate.get(item.date).push(item)
+      }
+
+      // 完整性校验：只需要覆盖「有已安排时段」的日期；整日无需值班/未安排时不要求填写
+      const missingDates = []
+      for (let day = 1; day <= daysInMonth; day++) {
+        const dateStr = `${curY}-${String(curM).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+        if (isTrackRule.value) {
+          const dayInfo = dayInfoMap[dateStr]
+          const dt = dayInfo?.day_type || (dayjs(dateStr).day() === 0 || dayjs(dateStr).day() === 6 ? 'weekend' : 'workday')
+          if (plannedSlotsForDayType(dt).length === 0) continue
+        }
+        if (!byDate.has(dateStr)) missingDates.push(dateStr)
+      }
+      if (missingDates.length > 0) {
+        const note = isTrackRule.value
+          ? '（仅统计覆盖计划中已安排条线的日期；无需值班/未安排的日期不要求填写）'
+          : ''
+        errors.push(`排班导入缺少以下需要值班的日期：${missingDates.join('、')}${note}`)
+      }
+
+      // 多班次/条线规则：每天只校验「已安排条线」的时段，必须且只能有一条值班项；
+      // off / 未安排的时段不要求填写（显式填写会在 parseImportSlot 阶段被拒绝）
+      if (isTrackRule.value) {
+        const rule = applicableRule.value
+        for (const [dateStr, items] of byDate.entries()) {
+          const dayInfo = dayInfoMap[dateStr]
+          if (!dayInfo) continue
+          const dtLabel = DAY_TYPE_META.find((d) => d.value === dayInfo.day_type)?.label || dayInfo.day_type
+          const planned = plannedSlotsForDayType(dayInfo.day_type, rule)
+          for (const { slot, track } of planned) {
+            const covering = items.filter((it) => (it.slot_codes || []).includes(slot.code))
+            if (covering.length === 0) {
+              errors.push(`${dateStr}（${dtLabel}）缺少时段「${slot.name}」的值班项`)
+            } else if (covering.length > 1) {
+              errors.push(`${dateStr}（${dtLabel}）的时段「${slot.name}」存在多条重复值班项`)
+            } else if (covering[0].track_id && covering[0].track_id !== track.id) {
+              errors.push(`${dateStr}（${dtLabel}）的时段「${slot.name}」归属条线与覆盖计划不一致`)
+            }
+          }
+        }
+      }
+      if (errors.length > 0) {
+        importScheduleErrors.value = errors
+        importSchedulePreview.value = []
+        return
       }
 
       // 第三遍：整体验证 — 每个组的导入人员必须与人员管理中该组的当前成员完全一致
@@ -949,7 +1593,19 @@ function handleScheduleImport(e) {
       }
 
       importScheduleErrors.value = errors
-      importScheduleWarnings.value = []
+      const warnings = []
+      if (errors.length === 0 && isTrackRule.value) {
+        const ruleWarnings = ruleCoverageWarnings.value
+        if (ruleWarnings.length > 0) {
+          warnings.push(
+            `规则中以下时段未安排（生成时留空），导入不要求填写：${ruleWarnings.map((w) => w.message).join('；')}`
+          )
+        }
+        if (isSealed.value && sealedEditAllowed.value) {
+          warnings.push('当前为已封印月份的临时修改：确认导入后将消耗二次验证凭证，该月保持封印并写入审计')
+        }
+      }
+      importScheduleWarnings.value = warnings
       importSchedulePreview.value = errors.length > 0 ? [] : parsed
     } catch (err) {
       ElMessage.error('文件解析失败，请检查是否为有效的 Excel 文件')
@@ -963,27 +1619,53 @@ function handleScheduleImport(e) {
 
 async function confirmScheduleImport() {
   if (!importSchedulePreview.value.length) return
+  const y = currentMonth.value.year()
+  const m = currentMonth.value.month() + 1
+  const sealedEdit = isSealed.value && sealedEditAllowed.value
+  if (isLocked.value && !sealedEdit) {
+    ElMessage.warning(isSealed.value ? '旧规则排班已封印，请先完成管理员二次验证' : '排班已锁定，请先解锁后再导入')
+    return
+  }
+  if (sealedEdit && !sealedEditToken.value) {
+    ElMessage.warning('二次验证凭证已失效，请关闭弹窗后重新验证')
+    return
+  }
   importScheduleLoading.value = true
   try {
-    const y = currentMonth.value.year()
-    const m = currentMonth.value.month() + 1
     const scheduleData = {
       year: y,
       month: m,
-      schedule: importSchedulePreview.value.map(item => ({
-        date: item.date,
-        day_type: item.day_type,
-        holiday_name: item.holiday_name,
-        group_id: item.group_id,
-        group_name: item.group_name,
-        employees: item.employees.map(e => ({ id: e.id, name: e.name })),
-      })),
+      schedule: importSchedulePreview.value.map(item => {
+        const base = {
+          date: item.date,
+          day_type: item.day_type,
+          holiday_name: item.holiday_name,
+          group_id: item.group_id,
+          group_name: item.group_name,
+          employees: item.employees.map(e => ({ id: e.id, name: e.name })),
+        }
+        if (item.slot_codes && item.slot_codes.length) {
+          base.slot_codes = item.slot_codes
+          base.slot_names = item.slot_names
+          base.all_day = item.all_day
+        }
+        if (item.track_id) {
+          base.track_id = item.track_id
+          base.track_name = item.track_name
+        }
+        return base
+      }),
+      step_up_token: sealedEdit ? sealedEditToken.value : null,
     }
 
-    // 检查是否已锁定
+    // 检查是否已被其他会话锁定（已封印月份仅在本次二次验证授权下允许）
     const existing = await scheduleApi.get(y, m)
-    if (existing?.locked) {
-      ElMessage.warning(`${y}年${m}月排班已锁定，请先解锁后再导入`)
+    if (existing?.locked && !sealedEdit) {
+      ElMessage.warning(
+        isSealed.value
+          ? `${y}年${m}月为已封印排班，请先完成管理员二次验证`
+          : `${y}年${m}月排班已锁定，请先解锁后再导入`
+      )
       return
     }
 
@@ -996,13 +1678,18 @@ async function confirmScheduleImport() {
     saveCacheMap(cacheMap)
 
     hasChange.value = false
-    ElMessage.success(`已成功导入 ${y}年${m}月 排班数据`)
+    if (sealedEdit) {
+      resetSealedEdit()
+      ElMessage.success(`已临时修改 ${y}年${m}月 已封印排班（保持封印并写入审计）`)
+    } else {
+      ElMessage.success(`已成功导入 ${y}年${m}月 排班数据`)
+    }
 
     importScheduleVisible.value = false
     importSchedulePreview.value = []
     await loadData(true)
   } catch (e) {
-    ElMessage.error('导入失败: ' + (e.response?.data?.detail || e.message || '未知错误'))
+    console.error('导入失败:', e)
   } finally {
     importScheduleLoading.value = false
   }
@@ -1010,77 +1697,124 @@ async function confirmScheduleImport() {
 </script>
 
 <template>
-  <div class="p-6 max-w-7xl mx-auto">
-    <!-- 页头 -->
-    <div class="flex items-center justify-between mb-6">
+  <div class="page">
+    <!-- 页头：标题 + 月份导航 -->
+    <div class="page-head">
       <div>
-        <div class="text-xs text-blue-600 font-mono tracking-[0.3em] uppercase mb-1">/ Schedule</div>
-        <h1 class="font-display text-3xl font-semibold text-gray-800">排班</h1>
-        <p class="text-sm text-gray-500 mt-1">选择起始组，一键生成轮转排班，可手动微调</p>
+        <h1 class="page-title">排班管理</h1>
+        <p class="page-desc">按当前适用规则生成轮转排班，可手动微调</p>
       </div>
-
-      <div class="flex items-center gap-3">
-        <button class="btn-ghost px-3" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
-        <div class="font-display text-2xl font-semibold num min-w-[160px] text-center">
+      <div class="flex items-center gap-1.5">
+        <span :title="isAtEarliestMonth ? `已到最早有排班数据的月份（${earliestMonth}），不能继续往前` : ''">
+          <button class="btn-ghost px-2" :disabled="isAtEarliestMonth" @click="prevMonth">
+            <el-icon><ArrowLeft /></el-icon>
+          </button>
+        </span>
+        <div class="num text-[15px] font-semibold min-w-[112px] text-center" style="color: var(--color-text)">
           {{ currentMonth.format('YYYY 年 M 月') }}
         </div>
-        <button class="btn-ghost px-3" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost px-2" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
         <button class="btn-ghost" @click="goToday">今天</button>
-        <div class="h-6 w-px bg-gray-200"></div>
         <el-date-picker
           v-model="monthPickerValue"
           type="month"
           format="YYYY 年 M 月"
-          placeholder="跳转到月份"
+          placeholder="跳转月份"
           :clearable="false"
-          size="default"
-          style="width: 160px"
+          :disabled-date="isDisabledMonth"
+          size="small"
+          style="width: 132px"
         />
       </div>
     </div>
 
-    <!-- 排班参数（仅登录后可操作） -->
-    <div v-if="canEdit" class="card p-5 mb-6">
-      <!-- 锁定提示 -->
-      <div v-if="isLocked" class="mb-4 px-3 py-2 bg-orange-50 border border-orange-200 rounded-md flex items-center justify-between">
-        <div class="flex items-center gap-2 text-sm text-orange-700">
-          <el-icon><Lock /></el-icon>
-          <span class="font-medium">排班已锁定</span>
-          <span class="text-orange-500">不可修改，如需调整请先解锁</span>
+    <!-- 状态提示：统一 notice 样式，按语义换色 -->
+    <div v-if="canEdit">
+      <!-- 规则覆盖提醒：未安排只提醒，不阻止保存与生成 -->
+      <div v-if="isTrackRule && ruleCoverageWarnings.length" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><WarningFilled /></el-icon>
+        <div>
+          <span class="font-semibold">覆盖提醒（不阻止保存与生成）：</span>
+          {{ ruleCoverageWarnings.map((w) => w.message).join('；') }}。这些时段生成时留空；如不需要值班，可在规则配置中设为「无需值班」。
         </div>
-        <button class="px-3 py-1 text-xs bg-orange-100 text-orange-700 rounded hover:bg-orange-200 transition-colors" @click="toggleLock">
+      </div>
+
+      <!-- 已封印（旧规则历史存档） -->
+      <div
+        v-if="isLocked && isSealed"
+        class="notice flex items-center justify-between gap-3 flex-wrap"
+        :class="sealedEditAllowed ? 'notice-success' : 'notice-warning'"
+      >
+        <div class="flex items-start gap-2">
+          <el-icon class="mt-0.5 shrink-0"><Lock /></el-icon>
+          <div>
+            <div class="font-semibold">
+              {{ sealedEditAllowed ? '已通过二次验证：本次可临时修改一次' : '排班已封印（旧规则历史存档）' }}
+            </div>
+            <div class="opacity-80 mt-0.5">
+              {{ sealedEditAllowed
+                ? '可手动调整或导入后保存一次；保存成功后立即恢复封印，并写入审计记录。'
+                : '默认仅可查看和统计；如需修订，需输入管理员密码并逐字输入确认短句，一次操作后自动恢复封印。' }}
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <template v-if="!sealedEditAllowed">
+            <button class="btn-warning btn-xs" @click="openSealedStepUp">
+              <el-icon><Lock /></el-icon>临时修改
+            </button>
+          </template>
+          <template v-else>
+            <span class="pill pill-primary">验证有效 · 待保存</span>
+            <button class="btn-ghost btn-xs" @click="exitSealedEdit">退出临时修改</button>
+          </template>
+        </div>
+      </div>
+
+      <!-- 普通锁定 -->
+      <div v-else-if="isLocked" class="notice notice-warning flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2">
+          <el-icon class="shrink-0"><Lock /></el-icon>
+          <span><span class="font-semibold">排班已锁定</span> · 不可修改，如需调整请先解锁</span>
+        </div>
+        <button class="btn-warning btn-xs shrink-0" @click="toggleLock">
           <el-icon><Unlock /></el-icon>解锁
         </button>
       </div>
 
-      <!-- 已保存但解锁状态提示 -->
-      <div v-if="savedSchedule && !isLocked && scheduleState === 'saved'" class="mb-4 px-3 py-2 bg-green-50 border border-green-200 rounded-md flex items-center justify-between text-sm text-green-700">
+      <!-- 已保存但解锁 -->
+      <div v-if="savedSchedule && !isLocked && scheduleState === 'saved'" class="notice notice-success flex items-center justify-between gap-3">
         <div class="flex items-center gap-2">
-          <el-icon><CircleCheck /></el-icon>
-          <span class="font-medium">排班已保存</span>
-          <span class="text-green-500">（已解锁，可修改排班数据）</span>
+          <el-icon class="shrink-0"><CircleCheck /></el-icon>
+          <span>
+            <span class="font-semibold">排班已保存</span>
+            <span v-if="!isTrackRule"> · 已解锁：该月为旧规则重建月份，重新生成后请保存并锁定</span>
+            <span v-else> · 已解锁，可修改排班数据</span>
+          </span>
         </div>
-        <button class="px-3 py-1 text-xs bg-green-100 text-green-700 rounded hover:bg-green-200 transition-colors" @click="toggleLock">
+        <button class="btn-warning btn-xs shrink-0" @click="toggleLock">
           <el-icon><Lock /></el-icon>重新锁定
         </button>
       </div>
 
-      <!-- 状态提示条 -->
-      <div v-if="scheduleState === 'preview'" class="mb-4 px-3 py-2 bg-blue-50 border border-blue-200 rounded-md flex items-center justify-between">
-        <div class="flex items-center gap-2 text-sm text-blue-700">
-          <el-icon><View /></el-icon>
-          <span class="font-medium">自动预览</span>
-          <span class="text-blue-500">根据上月排班自动生成，保存后生效</span>
-        </div>
+      <!-- 自动预览 -->
+      <div v-if="scheduleState === 'preview'" class="notice notice-info">
+        <el-icon class="mt-0.5 shrink-0"><View /></el-icon>
+        <span><span class="font-semibold">自动预览</span> · 根据上月排班自动生成，保存后生效</span>
       </div>
 
-      <div class="flex flex-wrap items-end gap-3">
-        <div class="w-64">
-          <label class="block text-xs font-medium text-gray-600 mb-2">
-            起始组
-            <span v-if="snapshotGroups.length" class="text-gray-400 font-normal">（按保存时快照显示）</span>
-          </label>
-          <el-select v-model="startGroupId" class="w-full" placeholder="选择起始组" :disabled="isLocked">
+      <!-- 参数 + 操作：合并成一行工具条 -->
+      <div class="toolbar">
+        <span v-if="applicableRule" class="toolbar-label">
+          规则
+          <span class="font-medium" style="color: var(--color-text-secondary)">{{ applicableRule.name }}</span>
+          <span style="color: var(--color-faint)">（{{ applicableRule.display_effective_from || applicableRule.effective_from }} 起）</span>
+        </span>
+
+        <!-- 旧单线规则：单一起始组 -->
+        <div v-if="!isTrackRule" class="flex items-center gap-1.5">
+          <span class="toolbar-label">起始组</span>
+          <el-select v-model="startGroupId" class="w-56" size="small" placeholder="选择起始组" :disabled="isLocked">
             <el-option
               v-for="g in displayGroups"
               :key="g.id"
@@ -1090,285 +1824,360 @@ async function confirmScheduleImport() {
             />
           </el-select>
         </div>
-        <div class="w-52">
-          <label class="block text-xs font-medium text-gray-600 mb-2">排班日期性质</label>
-          <el-select v-model="dayTypeFilter" multiple class="w-full" placeholder="选择需要排班的日期类型" :disabled="isLocked">
-            <el-option v-for="opt in dayTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
-          </el-select>
-        </div>
-        <div class="flex flex-wrap gap-2 items-center flex-1 justify-end">
-          <button class="btn-primary" @click="generateSchedule" :disabled="isLocked">
+        <!-- 条线规则：每条线各选起始组 -->
+        <template v-else>
+          <div v-for="t in requiredTracks" :key="t.id" class="flex items-center gap-1.5">
+            <span class="toolbar-label" :title="trackCoverageHint(t)">{{ t.name }}</span>
+            <el-select
+              v-model="trackStarts[t.id]"
+              class="w-48"
+              size="small"
+              placeholder="选择起始组"
+              :disabled="isLocked"
+            >
+              <el-option
+                v-for="g in (t.groups || [])"
+                :key="g.group_id"
+                :label="`${g.group_name}（${groupMemberCount(g.group_id)}人）`"
+                :value="g.group_id"
+                :disabled="groupMemberCount(g.group_id) === 0"
+              />
+            </el-select>
+          </div>
+        </template>
+
+        <div class="flex items-center gap-1.5 ml-auto">
+          <button
+            class="btn-soft"
+            @click="generateSchedule"
+            :disabled="isLocked || isSealed"
+            :title="isSealed ? '已封印的历史排班不可重新生成' : ''"
+          >
             <el-icon><MagicStick /></el-icon>生成排班
           </button>
-          <div class="h-6 w-px bg-gray-200"></div>
-          <button class="btn-ghost" @click="openScheduleImportDialog">
+          <button
+            class="btn-ghost"
+            :disabled="isLocked && !(isSealed && sealedEditAllowed)"
+            :title="isSealed && !sealedEditAllowed
+              ? '排班已封印：需先点击「临时修改」完成管理员二次验证'
+              : isLocked ? '排班已锁定，请先解锁后再导入' : '导入当前月排班表'"
+            @click="openScheduleImportDialog"
+          >
             <el-icon><Upload /></el-icon>导入
           </button>
           <button v-if="schedule.length > 0" class="btn-ghost" @click="exportSchedule">
             <el-icon><Download /></el-icon>导出
           </button>
-          <div class="h-6 w-px bg-gray-200"></div>
-          <!-- 保存按钮 -->
-          <button class="btn-primary" @click="saveSchedule" :disabled="scheduleState !== 'dirty' || isLocked">
+          <button v-if="savedSchedule" class="btn-ghost" @click="viewSnapshot" title="查看保存时的组/人员快照">
+            <el-icon><Memo /></el-icon>快照
+          </button>
+          <div class="divider-v"></div>
+          <button
+            class="btn-primary"
+            @click="saveSchedule"
+            :disabled="scheduleState !== 'dirty' || (isLocked && !(isSealed && sealedEditAllowed)) || (isTrackRule && startSelectionChanged)"
+          >
             <el-icon><DocumentChecked /></el-icon>
             {{
-              isLocked ? '已锁定' :
-              scheduleState === 'saved' ? '已保存' :
-              scheduleState === 'dirty' ? '保存排班' :
-              '保存排班'
+              isSealed && sealedEditAllowed
+                ? (scheduleState === 'dirty' ? '保存临时修改' : '待修改')
+                : isLocked ? '已锁定' :
+                scheduleState === 'saved' ? '已保存' :
+                '保存排班'
             }}
           </button>
-          <!-- 快照查看 -->
-          <button v-if="savedSchedule" class="btn-ghost" @click="viewSnapshot" title="查看保存时的组/人员快照">
-            <el-icon><Memo /></el-icon>
-          </button>
-          <!-- 取消排班按钮（锁定时禁用） -->
-          <button v-if="savedSchedule" class="btn-ghost text-red-500 hover:text-red-700" :disabled="isLocked" @click="cancelSchedule" title="取消当月排班，恢复自动预览">
-            <el-icon><Delete /></el-icon>
+          <button
+            v-if="savedSchedule"
+            class="btn-danger-ghost"
+            :disabled="isLocked || isSealed"
+            @click="cancelSchedule"
+            :title="isSealed ? '已封印排班不可取消（可经二次验证临时修改）' : '取消当月排班，恢复自动预览'"
+          >
+            <el-icon><Delete /></el-icon>取消排班
           </button>
         </div>
       </div>
-      <div v-if="scheduleState === 'dirty'" class="mt-3 text-xs text-amber-600 flex items-center gap-1">
-        <el-icon><Warning /></el-icon>有未保存的改动
+
+      <!-- 行内状态提醒 -->
+      <div v-if="scheduleState === 'dirty'" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><Warning /></el-icon>
+        <span>有未保存的改动</span>
+      </div>
+      <div v-if="isTrackRule && needsManualTrack && !savedSchedule" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><Warning /></el-icon>
+        <span>各条线轮转位置无法自动续接（条线序列 / 日期性质有调整），请为每条线选择起始组后生成排班</span>
+      </div>
+      <div v-if="isTrackRule && startSelectionChanged && !isLocked" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><Warning /></el-icon>
+        <span>起始组已修改：请点击「生成排班」按新起始组重新生成预览后再保存（当前预览仍按原起始组生成）</span>
       </div>
     </div>
-    <div v-else class="card p-5 mb-6 text-center text-sm text-gray-400">
-      登录后可生成和保存排班
+    <!-- 员工账号：只读查看提示（未登录时由顶栏右上角统一提示，这里不再重复） -->
+    <div v-else-if="authStore.isLoggedIn" class="notice notice-info flex items-center gap-2">
+      <el-icon class="shrink-0"><View /></el-icon>
+      <span>
+        <span class="font-semibold">只读查看</span> · 当前为员工账号，仅可查看排班；生成、调整、保存与导出需管理员操作
+      </span>
     </div>
 
     <!-- 排班日历 -->
-    <div class="card p-4" v-loading="loading">
-      <div class="grid grid-cols-7 gap-1 mb-2">
+    <!-- 多线条线规则的图例：左侧色条=所属条线，格子只看组与人员，不再满屏彩色标签 -->
+    <div
+      v-if="trackLegend.length"
+      class="flex items-center gap-3 flex-wrap mb-1.5 px-0.5 text-[11px]"
+      style="color: var(--color-muted)"
+    >
+      <span class="inline-flex items-center gap-1.5" style="color: var(--color-faint)">条线</span>
+      <span v-for="t in trackLegend" :key="t.id" class="inline-flex items-center gap-1.5">
+        <span class="inline-block w-2.5 h-2.5 rounded-sm shrink-0" :style="{ backgroundColor: t.color }"></span>
+        {{ t.name }}
+      </span>
+      <span class="ml-auto" style="color: var(--color-faint)">格子左侧细色条为所属条线</span>
+    </div>
+
+    <div class="cal" v-loading="loading">
+      <div class="cal-head">
         <div
           v-for="(w, i) in weekDays"
           :key="w"
-          class="text-center text-xs font-medium py-2"
-          :class="i === 5 || i === 6 ? 'text-blue-600' : 'text-gray-500'"
+          class="cal-head-cell"
+          :class="i >= 5 ? 'text-[#335c96]' : ''"
         >
-          {{ w }}
+          周{{ w }}
         </div>
       </div>
 
-      <div class="grid grid-cols-7 gap-1">
+      <div class="cal-grid">
         <div
           v-for="cell in calendarCells"
           :key="cell.date.format('YYYY-MM-DD')"
-          class="min-h-[100px] border border-gray-200 rounded-md p-2 transition-all relative"
-          :class="[
-            cell.inMonth ? 'bg-white' : 'bg-gray-50 opacity-50',
-            cell.item ? 'border-l-4' : '',
-          ]"
-          :style="{
-            borderLeftColor: cell.item ? (cell.item.day_type === 'holiday' ? '#f56c6c' : cell.item.day_type === 'vacation' ? '#e6a23c' : cell.item.day_type === 'weekend' ? '#409eff' : '#909399') : undefined,
-            zIndex: activeSelectDate === cell.date.format('YYYY-MM-DD') ? 10 : undefined,
-          }"
+          class="cal-cell p-1.5 min-h-[104px] flex flex-col"
+          :class="cell.inMonth ? cellTintClass(cell) : 'cal-cell-out'"
+          :style="{ zIndex: activeSelectDate === cell.date.format('YYYY-MM-DD') ? 10 : undefined }"
         >
-          <div class="flex items-center justify-between mb-1">
+          <div class="flex items-center justify-between gap-1 mb-1">
             <span
-              class="num text-sm font-medium"
-              :class="cell.date.day() === 0 || cell.date.day() === 6 ? 'text-blue-600' : 'text-gray-700'"
+              class="num text-[13px]"
+              :class="cell.inMonth && (cellDayType(cell) === 'holiday' || cellDayType(cell) === 'weekend') ? 'font-semibold' : ''"
+              :style="{ color: cellDateColor(cell) }"
             >
               {{ cell.date.date() }}
             </span>
-            <span v-if="cell.item" class="day-badge text-[10px]" :class="dayTypeClass(cell.item.day_type)">
-              {{ cell.item.holiday_name || dayTypeLabel(cell.item.day_type) }}
+            <span
+              v-if="cellBadgeText(cell)"
+              class="day-badge"
+              :class="'day-badge-' + cellDayType(cell)"
+            >
+              {{ cellBadgeText(cell) }}
             </span>
           </div>
 
-          <!-- 排班内容 -->
-          <div v-if="cell.item" class="space-y-1">
-            <el-select
-              v-if="canModify"
-              :model-value="cell.item.group_id"
-              size="small"
-              class="w-full schedule-day-select"
-              popper-class="schedule-day-popper"
-              @change="(val) => changeGroupForDay(cell.item, val)"
-              @visible-change="(vis) => activeSelectDate = vis ? cell.item.date : null"
+          <!-- 排班内容：以值班项为单位，一天可有多条（按日期性质 × 时段分组） -->
+          <div v-if="cell.items.length" class="space-y-1.5">
+            <div
+              v-for="(item, itemIdx) in cell.items"
+              :key="`${item.date}-${item.track_id ?? 'x'}-${itemIdx}`"
+              :class="[
+                itemIdx > 0 ? 'pt-1.5 border-t border-dashed border-[#e3e6ec]' : '',
+                isTrackRule && trackIndexOf(item) >= 0 ? 'pl-1.5' : '',
+              ]"
+              :style="itemTrackStyle(item)"
+              :title="itemTrackTitle(item)"
             >
-              <el-option v-for="g in displayGroups" :key="g.id" :label="`第${g.order_id}组`" :value="g.id">
-                <span class="text-xs">{{ groupOptionLabel(g) }}</span>
-              </el-option>
-            </el-select>
-            <!-- 组标签：已保存月份取快照（当时的序号+组名），组被删也不掉底 -->
-            <div v-else class="text-xs font-medium text-gray-700 leading-tight">
-              {{ cellGroupLabel(cell.item) }}
-              <span
-                v-if="snapshotGroupMap[cell.item.group_id] && !isGroupAlive(snapshotGroupMap[cell.item.group_id])"
-                class="text-[10px] text-gray-400"
-              >（组已撤销）</span>
+              <!-- 时段：全天是默认情况不再占一行；多时段/非全天时用小字标注 -->
+              <div
+                v-if="slotLabel(item) !== '全天'"
+                class="text-[10px] leading-tight mb-0.5 truncate"
+                style="color: var(--color-faint)"
+                :title="slotTitle(item)"
+              >
+                {{ slotLabel(item) }}
+              </div>
+              <el-select
+                v-if="canModify"
+                :model-value="item.group_id"
+                size="small"
+                class="w-full schedule-day-select"
+                popper-class="schedule-day-popper"
+                @change="(val) => changeGroupForDay(item, val)"
+                @visible-change="(vis) => activeSelectDate = vis ? item.date : null"
+              >
+                <el-option
+                  v-for="o in dayGroupOptions(item)"
+                  :key="o.g.id"
+                  :label="`第${o.g.order_id}组`"
+                  :value="o.g.id"
+                >
+                  <span class="text-xs">{{ dayOptionLabel(o) }}</span>
+                </el-option>
+              </el-select>
+              <!-- 组标签：已保存月份取快照（当时的序号+组名），组被删也不掉底 -->
+              <div v-else class="text-xs font-medium leading-tight" style="color: var(--color-text-secondary)">
+                {{ cellGroupLabel(item) }}
+                <span
+                  v-if="snapshotGroupMap[item.group_id] && !isGroupAlive(snapshotGroupMap[item.group_id])"
+                  class="text-[10px]"
+                  style="color: var(--color-faint)"
+                >（组已撤销）</span>
+              </div>
+              <!-- 值班人员：保存时冻结的人员，过长换行而不是截断 -->
+              <div class="text-[11px] leading-tight break-words mt-0.5" style="color: var(--color-muted)">
+                {{ cellEmployeeNames(item) }}
+              </div>
+              <button
+                v-if="canModify"
+                class="text-[10px] mt-0.5 hover:underline"
+                style="color: var(--color-danger)"
+                @click="removeItem(item)"
+              >
+                移除
+              </button>
             </div>
-            <!-- 值班人员：保存时冻结的人员，过长换行而不是截断 -->
-            <div class="text-[10px] text-gray-500 leading-tight break-words">
-              {{ cellEmployeeNames(cell.item) }}
-            </div>
-            <button
-              v-if="canModify"
-              class="text-[10px] text-red-400 hover:text-red-600"
-              @click="removeDay(cell.item.date)"
-            >
-              移除
-            </button>
           </div>
         </div>
       </div>
     </div>
 
     <!-- 排班概览 -->
-    <div v-if="schedule.length > 0" class="card p-5 mt-6">
-      <div class="section-title mb-4">本月排班概览</div>
-      <div class="flex flex-wrap gap-3">
-        <div v-for="(count, name) in stats" :key="name" class="flex items-center gap-2">
-          <div class="px-3 py-1.5 bg-gray-50 rounded-md">
-            <span class="text-sm text-gray-600">{{ name }}</span>
-            <span class="num text-sm font-semibold text-blue-600 ml-2">{{ count }} 天</span>
-          </div>
+    <div v-if="schedule.length > 0" class="card p-3 mt-3">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="section-label mr-1">本月概览</span>
+        <div v-for="(count, name) in stats" :key="name" class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#f7f8fa] text-xs">
+          <span style="color: var(--color-text-secondary)">{{ name }}</span>
+          <span class="num font-semibold" style="color: var(--color-text)">{{ count }} 天</span>
         </div>
-        <div class="px-3 py-1.5 bg-blue-50 rounded-md ml-auto">
-          <span class="text-sm text-gray-600">合计</span>
-          <span class="num text-sm font-semibold text-blue-700 ml-2">{{ schedule.length }} 天</span>
+        <div class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#eef1fe] text-xs ml-auto">
+          <span style="color: var(--color-text-secondary)">排班天数</span>
+          <span class="num font-semibold" style="color: var(--color-primary)">{{ scheduleDayCount }} 天</span>
+        </div>
+        <div class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#f7f8fa] text-xs">
+          <span style="color: var(--color-text-secondary)">值班项</span>
+          <span class="num font-semibold" style="color: var(--color-text)">{{ scheduleItemCount }} 项</span>
         </div>
       </div>
     </div>
 
-    <div v-else-if="!loading" class="card p-12 mt-6 text-center">
-      <el-icon size="40" class="text-gray-300 mb-3"><Calendar /></el-icon>
-      <div class="text-gray-500 mb-2">本月尚未排班</div>
-      <div class="text-xs text-gray-400">系统将根据上月排班自动预览，也可手动选择起始组生成</div>
+    <div v-else-if="!loading" class="card p-12 mt-3 text-center">
+      <el-icon size="32" class="mb-2" style="color: var(--color-faint)"><Calendar /></el-icon>
+      <div class="text-[13px] mb-1" style="color: var(--color-text-secondary)">本月尚未排班</div>
+      <div class="text-xs" style="color: var(--color-faint)">系统将根据上月排班自动预览，也可手动选择起始组生成</div>
     </div>
 
     <!-- 快照查看弹窗 -->
     <el-dialog v-model="snapshotVisible" :title="`人员快照 — ${currentMonth.format('YYYY年M月')}`" width="720px">
       <div v-if="snapshotData">
-        <div class="text-xs text-gray-400 mb-3">保存排班时的组与人员配置，用于历史统计回溯</div>
-        <!-- 人员快照表格 -->
+        <div class="text-xs mb-3" style="color: var(--color-faint)">保存排班时的组与人员配置，用于历史统计回溯</div>
         <div class="mb-4">
-          <div class="text-xs font-medium text-gray-500 mb-2">人员配置（共 {{ snapshotData.groups.length }} 组）</div>
-          <el-table
-            :data="snapshotData.groups"
-            size="small"
-            max-height="360"
-            row-key="id"
-          >
+          <div class="section-label mb-2">人员配置（共 {{ snapshotData.groups.length }} 组）</div>
+          <el-table :data="snapshotData.groups" size="small" max-height="360" row-key="id">
             <el-table-column label="组序号" width="70" align="center">
               <template #default="{ row }">
-                <span class="inline-flex items-center justify-center w-5 h-5 rounded bg-blue-500 text-white text-xs font-bold">{{ row.order_id }}</span>
+                <span class="num font-semibold" style="color: var(--color-text-secondary)">{{ row.order_id }}</span>
               </template>
             </el-table-column>
             <el-table-column label="组名" min-width="140">
               <template #default="{ row }">
-                <span class="font-medium text-gray-800">{{ row.name }}</span>
+                <span class="font-medium" style="color: var(--color-text)">{{ row.name }}</span>
               </template>
             </el-table-column>
             <el-table-column label="人数" width="60" align="center">
               <template #default="{ row }">
-                <span class="num text-sm">{{ row.employees.length }}</span>
+                <span class="num">{{ row.employees.length }}</span>
               </template>
             </el-table-column>
             <el-table-column label="组内人员" min-width="200">
               <template #default="{ row }">
-                <span v-if="row.employees.length === 0" class="text-xs text-gray-400">空组</span>
+                <span v-if="row.employees.length === 0" class="text-xs" style="color: var(--color-faint)">空组</span>
                 <template v-else>
                   <span
                     v-for="emp in row.employees"
                     :key="emp.id"
-                    class="px-1.5 py-0.5 rounded text-xs mr-1"
-                    :class="emp.state === 1 ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-500'"
+                    class="day-badge mr-1"
+                    :class="emp.state === 1 ? 'day-badge-workday' : 'pill-neutral'"
                   >
-                    {{ emp.name }}<span v-if="emp.state !== 1" class="text-[10px]">(不值班)</span>
+                    {{ emp.name }}<span v-if="emp.state !== 1" class="text-[10px]">（不值班）</span>
                   </span>
                 </template>
               </template>
             </el-table-column>
           </el-table>
         </div>
-        <!-- 变更记录表格 -->
-        <div v-if="snapshotData.state_logs && snapshotData.state_logs.length > 0">
-          <div class="text-xs font-medium text-gray-500 mb-2">变更记录（共 {{ snapshotData.state_logs.length }} 条）</div>
-          <el-table
-            :data="snapshotData.state_logs"
-            size="small"
-            max-height="260"
-          >
-            <el-table-column label="人员" min-width="120">
-              <template #default="{ row }">
-                <span class="text-gray-700">{{ row.employee_name }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="变更前" width="80" align="center">
-              <template #default="{ row }">
-                <span class="text-xs" :class="row.old_state === 1 ? 'text-green-600' : 'text-gray-400'">
-                  {{ row.old_state === 1 ? '值班' : '不值班' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="变更后" width="80" align="center">
-              <template #default="{ row }">
-                <span class="text-xs" :class="row.new_state === 1 ? 'text-green-600' : 'text-gray-400'">
-                  {{ row.new_state === 1 ? '值班' : '不值班' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="变更时间" min-width="150">
-              <template #default="{ row }">
-                <span class="text-xs text-gray-400">{{ row.changed_at?.substring(0, 19).replace('T', ' ') || '-' }}</span>
-              </template>
-            </el-table-column>
-          </el-table>
+        <div class="notice mt-1">
+          <div>
+            快照只冻结「保存排班那一刻」的组与人员，用于历史统计回溯。
+            人员之后的入组、离组、状态调整属于全局操作日志，请到
+            <button class="btn-quiet px-1" @click="snapshotVisible = false; router.push('/audit')">操作日志</button>
+            页按时间查看。
+          </div>
         </div>
       </div>
-      <div v-else class="py-8 text-center text-gray-400 text-sm">暂无快照数据</div>
+      <div v-else class="py-8 text-center text-[13px]" style="color: var(--color-faint)">暂无快照数据</div>
       <template #footer>
-        <div class="flex items-center gap-3">
-          <button class="btn-ghost" @click="exportSnapshot">
-            <el-icon><Download /></el-icon>导出 Excel
-          </button>
-          <button class="btn-primary" @click="snapshotVisible = false">关闭</button>
-        </div>
+        <button class="btn-ghost" @click="exportSnapshot">
+          <el-icon><Download /></el-icon>导出 Excel
+        </button>
+        <button class="btn-primary ml-2" @click="snapshotVisible = false">关闭</button>
       </template>
     </el-dialog>
 
     <!-- 导入排班预览弹窗 -->
-    <el-dialog v-model="importScheduleVisible" title="导入排班表" width="640px">
-      <div class="flex items-center gap-4 mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+    <el-dialog v-model="importScheduleVisible" title="导入排班表" width="680px">
+      <div v-if="isSealed && sealedEditAllowed" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><Lock /></el-icon>
+        <div>已封印月份临时修改：确认导入后将消耗本次二次验证凭证，该月仍保持封印并写入审计记录。</div>
+      </div>
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第一步：下载模板</div>
-          <div class="text-xs text-gray-500">只需填写日期、值班组、值班人员三列，日期性质自动从日期设置获取</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第一步：下载模板</div>
+          <div class="text-xs leading-relaxed" style="color: var(--color-muted)">
+            填写日期、时段、值班组、值班人员（日期性质自动取自日期设置）。模板已按覆盖计划预填需要值班的日期与时段；未安排或「无需值班」的时段不会出现，也无需填写。
+          </div>
         </div>
-        <button class="btn-primary" @click="downloadScheduleTemplate">
+        <button class="btn-ghost shrink-0" @click="downloadScheduleTemplate">
           <el-icon><Download /></el-icon>下载模板
         </button>
       </div>
-      <div class="flex items-center gap-4 mb-4 p-4 bg-gray-50 border border-gray-200 rounded-lg">
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第二步：选择文件</div>
-          <div class="text-xs text-gray-500">仅支持导入当前月（{{ currentMonth.format('YYYY 年 M 月') }}）的排班，必须包含当月全部日期，值班组和人员必须与人员管理数据一致</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第二步：选择文件</div>
+          <div class="text-xs leading-relaxed" style="color: var(--color-muted)">
+            仅支持导入当前月（{{ currentMonth.format('YYYY 年 M 月') }}）的排班，且只需覆盖覆盖计划中「已安排条线」的日期与时段：
+            每个已安排时段每天必须且只能有一条值班项；无需值班 / 未安排的时段不要求填写，填写了会报错。
+            值班组和人员必须与人员管理数据一致；旧模板缺「时段」列时按计划自动匹配（若同日跨多条条线请拆分填写）。
+          </div>
         </div>
-        <label class="btn-ghost cursor-pointer">
+        <label class="btn-ghost cursor-pointer shrink-0">
           <el-icon><Upload /></el-icon>选择文件
           <input type="file" accept=".xlsx,.xls" class="hidden" @change="handleScheduleImport" />
         </label>
       </div>
       <!-- 解析中 -->
-      <div v-if="importScheduleParsing" class="mb-3 p-4 text-center text-sm text-blue-600">
+      <div v-if="importScheduleParsing" class="mb-3 p-4 text-center text-[13px]" style="color: var(--color-primary)">
         <el-icon class="is-loading"><Loading /></el-icon>
         正在解析文件并验证数据...
       </div>
       <!-- 校验错误 -->
-      <div v-if="importScheduleErrors.length > 0" class="mb-3 p-3 bg-red-50 border border-red-200 rounded-md">
-        <div class="text-sm font-medium text-red-600 mb-1">数据校验失败</div>
-        <div v-for="(err, i) in importScheduleErrors" :key="i" class="text-xs text-red-500">{{ err }}</div>
+      <div v-if="importScheduleErrors.length > 0" class="notice notice-danger">
+        <div class="w-full">
+          <div class="font-semibold mb-1">数据校验失败</div>
+          <div v-for="(err, i) in importScheduleErrors" :key="i">{{ err }}</div>
+        </div>
       </div>
       <!-- 警告 -->
-      <div v-if="importScheduleWarnings.length > 0" class="mb-3 p-3 bg-amber-50 border border-amber-200 rounded-md">
-        <div class="text-sm font-medium text-amber-600 mb-1">注意</div>
-        <div v-for="(w, i) in importScheduleWarnings" :key="i" class="text-xs text-amber-600">{{ w }}</div>
+      <div v-if="importScheduleWarnings.length > 0" class="notice notice-warning">
+        <div class="w-full">
+          <div class="font-semibold mb-1">注意</div>
+          <div v-for="(w, i) in importScheduleWarnings" :key="i">{{ w }}</div>
+        </div>
       </div>
       <!-- 预览 -->
       <div v-if="importSchedulePreview.length > 0">
-        <div class="text-xs font-medium text-gray-600 mb-2">预览（共 {{ importSchedulePreview.length }} 天，导入到 {{ currentMonth.format('YYYY 年 M 月') }}）</div>
+        <div class="text-xs mb-2" style="color: var(--color-muted)">
+          预览（共 {{ importSchedulePreview.length }} 条值班项，导入到 {{ currentMonth.format('YYYY 年 M 月') }}）
+        </div>
         <el-table :data="importSchedulePreview.slice(0, 20)" size="small" max-height="320">
           <el-table-column prop="date" label="日期" width="120" />
+          <el-table-column prop="slot_label" label="时段" width="90" />
           <el-table-column prop="group_name" label="值班组" width="120" />
           <el-table-column label="值班人员">
             <template #default="{ row }">
@@ -1376,16 +2185,24 @@ async function confirmScheduleImport() {
             </template>
           </el-table-column>
         </el-table>
-        <div v-if="importSchedulePreview.length > 20" class="text-xs text-gray-400 mt-2 text-center">
+        <div v-if="importSchedulePreview.length > 20" class="text-xs mt-2 text-center" style="color: var(--color-faint)">
           仅显示前 20 条，共 {{ importSchedulePreview.length }} 条
         </div>
       </div>
       <template #footer>
         <button class="btn-ghost" @click="importScheduleVisible = false; importScheduleErrors = []; importScheduleWarnings = []">关闭</button>
         <button v-if="importSchedulePreview.length > 0" class="btn-primary ml-2" :disabled="importScheduleLoading" @click="confirmScheduleImport">
-          {{ importScheduleLoading ? '导入中...' : '确认导入' }}
+          {{ importScheduleLoading ? '导入中...' : (isSealed && sealedEditAllowed ? '确认临时导入' : '确认导入') }}
         </button>
       </template>
     </el-dialog>
+
+    <!-- 已封印历史排班的管理员二次验证 -->
+    <StepUpDialog
+      v-model="sealedStepUpVisible"
+      :scope="`schedule:${currentMonth.format('YYYY-MM')}`"
+      description="该月为旧规则已封印排班。验证通过后本次仅可保存或导入一次修改，操作成功后自动恢复封印并写入审计记录。"
+      @verified="onSealedStepUpVerified"
+    />
   </div>
 </template>

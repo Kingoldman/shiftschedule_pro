@@ -9,7 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 import { parseDateStr, CHINESE_HOLIDAYS } from '@/utils/format'
 
 const authStore = useAuthStore()
-const canEdit = computed(() => authStore.isLoggedIn)
+const canEdit = computed(() => authStore.canEdit)
 
 const currentMonth = ref(dayjs())
 const monthPickerValue = computed({
@@ -111,7 +111,11 @@ async function loadDays(forceRefresh = false) {
   }
 }
 
-onMounted(loadDays)
+onMounted(() => {
+  loadDays()
+  // 预先拉一次已修改清单，供「年度修改记录」按钮显示当年天数
+  loadAllModified()
+})
 // 注意：不能直接 watch(currentMonth, loadDays)，因为 watch 回调签名是 (newVal, oldVal)，
 // loadDays 的 forceRefresh 参数会被误传为 dayjs 对象（truthy），导致缓存逻辑被跳过
 watch(currentMonth, () => loadDays())
@@ -185,19 +189,76 @@ const modifiedDays = computed(() => {
 // 过滤后的日历高亮：是否高亮显示已修改日期
 const highlightModified = ref(true)
 
-// ===== 全局已修改日期清单 =====
+// ===== 已修改日期：按年度查看（日期一般按整年设置） =====
 const modifiedDialogVisible = ref(false)
 const allModifiedDays = ref([])
 const modifiedLoading = ref(false)
+const MODIFIED_ALL_YEARS = 'all'
+const modifiedYear = ref(dayjs().year())
 
-async function openModifiedDialog() {
-  modifiedDialogVisible.value = true
-  modifiedLoading.value = true
+async function loadAllModified() {
   try {
     const data = await dayApi.listModified()
     allModifiedDays.value = data || []
   } catch {
-    allModifiedDays.value = []
+    // 保留已有数据，避免弹窗闪空
+  }
+}
+
+// 年份选项：数据里出现过的年份 + 当前查看月份所在年份，倒序
+const modifiedYearOptions = computed(() => {
+  const ys = new Set(
+    allModifiedDays.value.map((d) => Number(String(d.date).slice(0, 4)))
+  )
+  ys.add(currentMonth.value.year())
+  return [...ys].filter((y) => !Number.isNaN(y)).sort((a, b) => b - a)
+})
+function modifiedYearCount(year) {
+  const prefix = `${year}-`
+  return allModifiedDays.value.filter((d) => d.date.startsWith(prefix)).length
+}
+const currentYearModifiedCount = computed(() =>
+  modifiedYearCount(currentMonth.value.year())
+)
+const filteredModifiedDays = computed(() => {
+  if (modifiedYear.value === MODIFIED_ALL_YEARS) return allModifiedDays.value
+  const prefix = `${modifiedYear.value}-`
+  return allModifiedDays.value.filter((d) => d.date.startsWith(prefix))
+})
+// 所选年度 12 个月的修改天数分布，点有修改的月份直接跳到该月日历
+const modifiedMonthStats = computed(() => {
+  if (modifiedYear.value === MODIFIED_ALL_YEARS) return []
+  const counts = Array.from({ length: 12 }, () => 0)
+  for (const d of filteredModifiedDays.value) {
+    const m = Number(String(d.date).slice(5, 7))
+    if (m >= 1 && m <= 12) counts[m - 1]++
+  }
+  return counts
+})
+function jumpToModifiedMonth(month) {
+  currentMonth.value = dayjs(
+    `${modifiedYear.value}-${String(month).padStart(2, '0')}-01`
+  )
+  showModifiedOnly.value = true
+  modifiedDialogVisible.value = false
+}
+
+async function openModifiedDialog() {
+  // 默认看当前查看月份所在年度；该年没有修改时自动切到最近有修改的年份
+  modifiedYear.value = currentMonth.value.year()
+  modifiedDialogVisible.value = true
+  modifiedLoading.value = true
+  try {
+    await loadAllModified()
+    if (
+      modifiedYearCount(modifiedYear.value) === 0 &&
+      allModifiedDays.value.length > 0
+    ) {
+      const latest = modifiedYearOptions.value.find(
+        (y) => modifiedYearCount(y) > 0
+      )
+      if (latest) modifiedYear.value = latest
+    }
   } finally {
     modifiedLoading.value = false
   }
@@ -239,6 +300,7 @@ async function batchSetDayType() {
     saveDayCacheMap(cacheMap)
     invalidateScheduleCache([`${y}-${m}`])
     await loadDays(true)
+    loadAllModified()
   } catch (e) { console.error('操作失败:', e) }
 }
 
@@ -277,6 +339,7 @@ async function resetSelectedToDefault() {
     saveDayCacheMap(cacheMap)
     invalidateScheduleCache([`${y}-${m}`])
     await loadDays(true)
+    loadAllModified()
   } catch (e) { console.error('操作失败:', e) }
 }
 
@@ -310,6 +373,7 @@ async function resetMonthToDefault() {
     saveDayCacheMap(cacheMap)
     invalidateScheduleCache([`${y}-${m}`])
     await loadDays(true)
+    loadAllModified()
   } catch (e) { console.error('操作失败:', e) }
 }
 
@@ -518,8 +582,10 @@ async function confirmDayImport() {
     // 如果当前月在导入数据中，刷新视图；否则提示用户切换
     if (importedMonths.has(currentKey)) {
       await loadDays(true)
+      loadAllModified()
       ElMessage.success(result.msg || `已导入 ${importCount} 天日期设置`)
     } else {
+      loadAllModified()
       const monthLabels = monthList.map(mk => {
         const [y, m] = mk.split('-').map(Number)
         return `${y}年${m}月`
@@ -539,276 +605,247 @@ async function confirmDayImport() {
 </script>
 
 <template>
-  <div class="p-6 max-w-7xl mx-auto">
-    <!-- 页头 -->
-    <div class="flex items-center justify-between mb-6">
+  <div class="page">
+    <!-- 页头：标题 + 月份导航 -->
+    <div class="page-head">
       <div>
-        <div class="text-xs text-blue-600 font-mono tracking-[0.3em] uppercase mb-1">/ Calendar</div>
-        <h1 class="font-display text-3xl font-semibold text-gray-800">日期设置</h1>
-        <p class="text-sm text-gray-500 mt-1">点击日期选择，批量设置节假日、调休补班</p>
-        <!-- 全局操作按钮：放在最上方，因为这两个功能针对所有日期 -->
-        <div class="flex items-center gap-2 mt-3">
-          <template v-if="canEdit">
-            <button class="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-50 text-blue-600 hover:bg-blue-100 border border-blue-200 flex items-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed" :disabled="monthHasSchedule" @click="openDayImportDialog">
-              <el-icon><Upload /></el-icon>导入日期
-            </button>
-          </template>
-          <button class="px-3 py-1.5 rounded-md text-xs font-medium bg-amber-50 text-amber-600 hover:bg-amber-100 border border-amber-200 flex items-center gap-1 transition-colors" @click="openModifiedDialog">
-            <el-icon><List /></el-icon>所有已修改日期
-          </button>
-        </div>
+        <h1 class="page-title">日期设置</h1>
+        <p class="page-desc">点击日期多选，批量设置为节假日或调休补班</p>
       </div>
-
-      <!-- 月份导航 -->
-      <div class="flex items-center gap-3">
-        <button class="btn-ghost px-3" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
-        <div class="text-center min-w-[160px]">
-          <div class="font-display text-2xl font-semibold num">{{ currentMonth.format('YYYY 年 M 月') }}</div>
+      <div class="flex items-center gap-1.5">
+        <button class="btn-ghost px-2" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
+        <div class="num text-[15px] font-semibold min-w-[112px] text-center" style="color: var(--color-text)">
+          {{ currentMonth.format('YYYY 年 M 月') }}
         </div>
-        <button class="btn-ghost px-3" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost px-2" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
         <button class="btn-ghost" @click="goToday">今天</button>
-        <div class="h-6 w-px bg-gray-200"></div>
         <el-date-picker
           v-model="monthPickerValue"
           type="month"
           format="YYYY 年 M 月"
-          placeholder="跳转到月份"
+          placeholder="跳转月份"
           :clearable="false"
-          size="default"
-          style="width: 160px"
+          size="small"
+          style="width: 132px"
         />
       </div>
     </div>
 
-    <!-- 工具栏 -->
+    <!-- 工具条：选择 → 设定性质 → 应用，一行完成 -->
     <template v-if="canEdit">
-      <!-- 排班已保存提示 -->
-      <div v-if="monthHasSchedule" class="card p-3 mb-4 flex items-center gap-3 bg-orange-50 border-orange-200">
-        <el-icon class="text-orange-500"><Lock /></el-icon>
-        <span class="text-sm text-orange-700">
-          本月已保存排班，日期属性已锁定不可修改。如需调整请先到「排班」页面取消当月排班
-        </span>
+      <div v-if="monthHasSchedule" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><Lock /></el-icon>
+        <span>本月已保存排班，日期属性已锁定不可修改。如需调整请先到「排班管理」取消当月排班。</span>
       </div>
-      <div v-if="canEditDays" class="card p-4 mb-6 flex items-center gap-4 flex-wrap">
-        <div class="text-sm text-gray-600">
-          已选 <span class="num font-semibold text-blue-600">{{ selectedDates.size }}</span> 天
+
+      <div v-if="canEditDays" class="toolbar">
+        <span class="toolbar-label">
+          已选 <span class="num font-semibold" style="color: var(--color-primary)">{{ selectedDates.size }}</span> 天
+        </span>
+        <div class="divider-v"></div>
+        <span class="toolbar-label">设为</span>
+        <div class="seg">
+          <button
+            v-for="opt in dayTypeOptions"
+            :key="opt.value"
+            class="seg-item"
+            :class="activeDayType === opt.value ? 'seg-item-active' : ''"
+            @click="activeDayType = opt.value"
+          >
+            {{ opt.label }}
+          </button>
         </div>
-        <div class="h-6 w-px bg-gray-200"></div>
-        <div class="flex items-center gap-2">
-          <span class="text-xs text-gray-500">设为：</span>
-          <div class="flex gap-1">
-            <button
-              v-for="opt in dayTypeOptions"
-              :key="opt.value"
-              class="px-3 py-1 rounded-md text-xs font-medium transition-all"
-              :class="[
-                activeDayType === opt.value ? 'ring-2 ring-blue-500 ring-offset-1' : '',
-                opt.color,
-              ]"
-              @click="activeDayType = opt.value"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-          <!-- 节假日名称：下拉选择 + 自定义输入 -->
-          <div v-if="activeDayType === 'holiday'" class="flex items-center gap-2">
-            <span class="text-xs text-gray-500">名称：</span>
-            <el-select
-              :model-value="holidayOptions.some(o => o.value === holidayRemark) ? holidayRemark : ''"
-              placeholder="选择节假日"
-              size="small"
-              class="w-28"
-              clearable
-              @change="onHolidaySelect"
-            >
-              <el-option v-for="opt in holidayOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
-            </el-select>
-            <span class="text-xs text-gray-400">或</span>
-            <el-input
-              v-model="holidayRemark"
-              size="small"
-              placeholder="自定义名称"
-              class="w-28"
-              clearable
-            />
-          </div>
-        </div>
+        <!-- 节假日名称：下拉选择 + 自定义输入 -->
+        <template v-if="activeDayType === 'holiday'">
+          <el-select
+            :model-value="holidayOptions.some(o => o.value === holidayRemark) ? holidayRemark : ''"
+            placeholder="选择节假日"
+            size="small"
+            class="w-28"
+            clearable
+            @change="onHolidaySelect"
+          >
+            <el-option v-for="opt in holidayOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+          </el-select>
+          <el-input
+            v-model="holidayRemark"
+            size="small"
+            placeholder="或自定义名称"
+            class="w-28"
+            clearable
+          />
+        </template>
         <button class="btn-primary ml-auto" @click="batchSetDayType" :disabled="selectedDates.size === 0">
-          <el-icon><Check /></el-icon>批量应用
+          <el-icon><Check /></el-icon>应用
         </button>
-        <div class="h-6 w-px bg-gray-200"></div>
-        <button
-          class="btn-ghost text-xs"
-          :disabled="selectedDates.size === 0"
-          @click="resetSelectedToDefault"
-        >
+        <button class="btn-ghost" :disabled="selectedDates.size === 0" @click="resetSelectedToDefault">
           <el-icon><RefreshLeft /></el-icon>重置选中
         </button>
-        <button class="btn-ghost text-xs text-amber-600" @click="resetMonthToDefault">
+        <button class="btn-quiet" @click="resetMonthToDefault">
           <el-icon><Refresh /></el-icon>重置当月
         </button>
       </div>
 
-      <!-- 修改记录提示条 -->
-      <div v-if="modifiedDays.length > 0" class="card p-3 mb-4 flex items-center gap-3 bg-amber-50 border-amber-200">
-        <el-icon class="text-amber-500"><WarningFilled /></el-icon>
-        <span class="text-sm text-amber-700">
-          当月有 <span class="num font-semibold">{{ modifiedDays.length }}</span> 天已修改
-        </span>
-        <label class="ml-auto flex items-center gap-1.5 text-xs text-amber-700 cursor-pointer">
+      <!-- 当月有修改时的提示 + 筛选 -->
+      <div v-if="modifiedDays.length > 0" class="notice notice-warning">
+        <el-icon class="mt-0.5 shrink-0"><WarningFilled /></el-icon>
+        <span>当月有 <span class="num font-semibold">{{ modifiedDays.length }}</span> 天已修改</span>
+        <label class="ml-auto flex items-center gap-1.5 cursor-pointer shrink-0">
           <input type="checkbox" v-model="showModifiedOnly" />
-          <span>仅查看已修改日期</span>
+          <span>仅看已修改</span>
         </label>
       </div>
     </template>
+    <div v-else class="notice">登录后可编辑日期性质</div>
 
-    <div v-else class="card p-4 mb-6 text-center text-sm text-gray-400">
-      登录后可编辑日期性质
-    </div>
-
-    <!-- 日历 -->
-    <div class="card p-4" v-loading="loading">
-      <div class="grid grid-cols-7 gap-1 mb-2">
+    <!-- 日历：紧凑网格，一屏看全整月 -->
+    <div class="cal" v-loading="loading">
+      <div class="cal-head">
         <div
           v-for="(w, i) in weekDays"
           :key="w"
-          class="text-center text-xs font-medium py-2"
-          :class="i === 5 || i === 6 ? 'text-blue-600' : 'text-gray-500'"
+          class="cal-head-cell"
+          :class="i >= 5 ? 'text-[#335c96]' : ''"
         >
-          {{ w }}
+          周{{ w }}
         </div>
       </div>
 
-      <div class="grid grid-cols-7 gap-1">
+      <div class="cal-grid">
         <div
           v-for="cell in calendarCells"
           :key="cell.date.format('YYYY-MM-DD')"
-          class="aspect-square border border-gray-200 rounded-md p-2 transition-all relative group"
+          class="cal-cell px-2 py-1.5 flex items-center justify-between gap-1"
           :class="[
-            cell.inMonth ? (canEditDays ? 'cursor-pointer hover:border-blue-300 hover:shadow-sm' : '') : 'bg-gray-50 opacity-50',
-            selectedDates.has(cell.date.format('YYYY-MM-DD')) ? 'ring-2 ring-blue-500 border-blue-500' : '',
-            // 已修改日期加边框高亮
-            (cell.inMonth && cell.info && isModified(cell.info)) ? 'border-amber-400 border-2' : '',
-            // 仅查看已修改时，未修改日期变淡
-            (showModifiedOnly && cell.inMonth && cell.info && !isModified(cell.info)) ? 'opacity-25' : '',
-            (showModifiedOnly && cell.inMonth && !cell.info) ? 'opacity-25' : '',
+            cell.inMonth ? (canEditDays ? 'cursor-pointer hover:bg-[#f7f8fa]' : '') : 'cal-cell-out',
+            selectedDates.has(cell.date.format('YYYY-MM-DD')) ? '!bg-[#eef1fe] ring-1 ring-inset ring-[#3f4bd0]' : '',
+            (showModifiedOnly && cell.inMonth && !(cell.info && isModified(cell.info))) ? 'opacity-30' : '',
           ]"
           @click="cell.inMonth && toggleSelect(cell.date.format('YYYY-MM-DD'))"
         >
-          <div class="flex items-start justify-between">
-            <span
-              class="num text-sm font-medium"
-              :class="cell.date.day() === 0 || cell.date.day() === 6 ? 'text-blue-600' : 'text-gray-700'"
-            >
-              {{ cell.date.date() }}
-            </span>
-            <span
-              v-if="cell.info && cell.inMonth"
-              class="day-badge text-[10px]"
-              :class="dayTypeClass(cell.info.day_type)"
-            >
-              {{ dayDisplay(cell.info) }}
-            </span>
-          </div>
-          <!-- 已修改日期标记点 -->
+          <span
+            class="num text-[13px]"
+            :class="[
+              !cell.inMonth ? 'text-[#cfd4dd]' : (cell.date.day() === 0 || cell.date.day() === 6) ? 'text-[#335c96]' : 'text-[#3f4652]',
+              selectedDates.has(cell.date.format('YYYY-MM-DD')) ? 'font-semibold text-[#3f4bd0]' : '',
+            ]"
+          >
+            {{ cell.date.date() }}
+          </span>
+          <span
+            v-if="cell.info && cell.inMonth"
+            class="day-badge truncate"
+            :class="'day-badge-' + cell.info.day_type"
+            :title="dayDisplay(cell.info)"
+          >
+            {{ dayDisplay(cell.info) }}
+          </span>
+          <!-- 已修改标记点 -->
           <span
             v-if="cell.inMonth && cell.info && isModified(cell.info)"
-            class="absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-500"
+            class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#dfa23c]"
             title="已修改"
           ></span>
         </div>
       </div>
     </div>
 
-    <!-- 月份统计 -->
-    <div class="grid grid-cols-4 gap-4 mt-6">
-      <div v-for="opt in dayTypeOptions" :key="opt.value" class="card p-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <div class="text-xs text-gray-500 mb-1">{{ opt.label }}</div>
-            <div class="font-display text-3xl font-semibold num text-gray-800">
-              {{ monthStats[opt.value] }}
-            </div>
+    <!-- 月份统计 + 已修改明细 -->
+    <div class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-3 mt-3">
+      <div class="card p-3">
+        <div class="section-label mb-2">当月天数分布</div>
+        <div class="grid grid-cols-2 gap-2">
+          <div v-for="opt in dayTypeOptions" :key="opt.value" class="flex items-center justify-between px-2.5 py-2 rounded-md bg-[#f7f8fa]">
+            <span class="day-badge" :class="'day-badge-' + opt.value">{{ opt.label }}</span>
+            <span class="num text-[15px] font-semibold" style="color: var(--color-text)">{{ monthStats[opt.value] }}</span>
           </div>
-          <div class="w-10 h-10 rounded-md flex items-center justify-center" :class="opt.color">
-            <span class="num text-xs font-bold">{{ opt.value[0].toUpperCase() }}</span>
+        </div>
+      </div>
+
+      <div v-if="canEdit && modifiedDays.length > 0" class="card p-3">
+        <div class="flex items-center justify-between mb-2">
+          <div class="section-label">已修改日期明细</div>
+          <span class="text-[11px]" style="color: var(--color-faint)">默认：按星期推算工作日 / 周末</span>
+        </div>
+        <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+          <div
+            v-for="d in modifiedDays"
+            :key="d.date"
+            class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#f7f8fa] text-xs"
+          >
+            <span class="num" style="color: var(--color-text-secondary)">{{ d.date }}</span>
+            <span style="color: var(--color-faint)">周{{ weekdayName(d.date) }}</span>
+            <span class="day-badge" :class="'day-badge-' + d.day_type">{{ dayDisplay(d) }}</span>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 已修改日期明细 -->
-    <div v-if="canEdit && modifiedDays.length > 0" class="card mt-6">
-      <div class="px-5 py-3 border-b border-gray-200 flex items-center justify-between">
-        <div class="section-title flex items-center gap-2">
-          <span>已修改日期明细</span>
-          <span class="text-xs text-amber-500 bg-amber-50 px-2 py-0.5 rounded">{{ modifiedDays.length }} 天</span>
-        </div>
-        <span class="text-xs text-gray-400">默认状态：工作日/周末（按星期推算）</span>
-      </div>
-      <div class="p-3 max-h-48 overflow-y-auto">
-        <div class="flex flex-wrap gap-2">
-          <div
-            v-for="d in modifiedDays"
-            :key="d.date"
-            class="flex items-center gap-1.5 px-2 py-1 rounded-md bg-gray-50 border border-gray-200 text-xs"
-          >
-            <span class="num font-medium text-gray-700">{{ d.date }}</span>
-            <span class="text-gray-300">·</span>
-            <span class="text-gray-400">周{{ weekdayName(d.date) }}</span>
-            <span class="text-gray-300">→</span>
-            <span class="font-medium" :class="dayTypeClass(d.day_type)">{{ dayDisplay(d) }}</span>
-          </div>
-        </div>
-      </div>
+    <!-- 全局操作：针对所有日期，放右下 -->
+    <div class="flex items-center gap-2 mt-3">
+      <button v-if="canEdit" class="btn-ghost" :disabled="monthHasSchedule" @click="openDayImportDialog">
+        <el-icon><Upload /></el-icon>导入日期
+      </button>
+      <button class="btn-ghost" @click="openModifiedDialog">
+        <el-icon><List /></el-icon>
+        <span>{{ currentMonth.year() }} 年修改记录</span>
+        <span
+          v-if="currentYearModifiedCount > 0"
+          class="num text-xs"
+          style="color: var(--color-muted)"
+        >{{ currentYearModifiedCount }} 天</span>
+      </button>
     </div>
 
     <!-- 导入日期设置弹窗 -->
     <el-dialog v-model="importDayVisible" title="导入日期设置" width="560px">
-      <div class="flex items-center gap-4 mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第一步：下载模板</div>
-          <div class="text-xs text-gray-500">按模板格式填写日期、日期性质和节假日名称，支持跨月数据</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第一步：下载模板</div>
+          <div class="text-xs" style="color: var(--color-muted)">按模板格式填写日期、日期性质和节假日名称，支持跨月数据</div>
         </div>
-        <button class="btn-primary" @click="downloadDayTemplate">
+        <button class="btn-ghost shrink-0" @click="downloadDayTemplate">
           <el-icon><Download /></el-icon>下载模板
         </button>
       </div>
-      <div class="flex items-center gap-4 mb-4 p-4 bg-gray-50 border border-gray-200 rounded-lg">
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第二步：选择文件</div>
-          <div class="text-xs text-gray-500">支持多种日期格式（2026-01-01、2026/1/1、2026年1月1日、20260101、Excel日期等），节假日必须填写名称。已保存排班的月份不可导入</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第二步：选择文件</div>
+          <div class="text-xs leading-relaxed" style="color: var(--color-muted)">支持多种日期格式（2026-01-01、2026/1/1、2026年1月1日、20260101、Excel 日期等），节假日必须填写名称。已保存排班的月份不可导入</div>
         </div>
-        <label class="btn-ghost cursor-pointer">
+        <label class="btn-ghost cursor-pointer shrink-0">
           <el-icon><Upload /></el-icon>选择文件
           <input type="file" accept=".xlsx,.xls" class="hidden" @change="handleDayImportFile" />
         </label>
       </div>
       <!-- 解析中 -->
-      <div v-if="importDayParsing" class="mb-3 p-4 text-center text-sm text-blue-600">
+      <div v-if="importDayParsing" class="mb-3 p-4 text-center text-[13px]" style="color: var(--color-primary)">
         <el-icon class="is-loading"><Loading /></el-icon>
         正在解析文件并验证数据...
       </div>
       <!-- 校验错误 -->
-      <div v-if="importDayErrors.length > 0" class="mb-3 p-3 bg-red-50 border border-red-200 rounded-md">
-        <div class="text-sm font-medium text-red-600 mb-1">数据校验失败</div>
-        <div v-for="(err, i) in importDayErrors" :key="i" class="text-xs text-red-500">{{ err }}</div>
+      <div v-if="importDayErrors.length > 0" class="notice notice-danger">
+        <div class="w-full">
+          <div class="font-semibold mb-1">数据校验失败</div>
+          <div v-for="(err, i) in importDayErrors" :key="i">{{ err }}</div>
+        </div>
       </div>
       <div v-if="importDayPreview.length > 0">
-        <div class="text-xs font-medium text-gray-600 mb-2">预览（共 {{ importDayPreview.length }} 天）</div>
-        <div class="mb-2 text-xs flex items-center gap-2">
-          <span class="text-gray-500">涉及月份：</span>
-          <span class="px-2 py-0.5 rounded bg-blue-50 text-blue-600 font-medium">{{ importPreviewMonths.join('、') }}</span>
-          <span v-if="!importIncludesCurrentMonth" class="text-amber-600">（当前月不在导入数据中，导入后将自动切换到对应月份）</span>
+        <div class="text-xs mb-2 flex items-center gap-2 flex-wrap" style="color: var(--color-muted)">
+          <span>预览（共 {{ importDayPreview.length }} 天）</span>
+          <span class="pill pill-primary">{{ importPreviewMonths.join('、') }}</span>
+          <span v-if="!importIncludesCurrentMonth" style="color: var(--color-warning)">当前月不在导入数据中，导入后将自动切换到对应月份</span>
         </div>
         <el-table :data="importDayPreview.slice(0, 30)" size="small" max-height="280">
           <el-table-column prop="date" label="日期" width="120" />
-          <el-table-column label="性质" width="80">
-            <template #default="{ row }">{{ dayTypeLabel(row.day_type) }}</template>
+          <el-table-column label="性质" width="90">
+            <template #default="{ row }">
+              <span class="day-badge" :class="'day-badge-' + row.day_type">{{ dayTypeLabel(row.day_type) }}</span>
+            </template>
           </el-table-column>
           <el-table-column prop="remark" label="节假日名称" />
         </el-table>
-        <div v-if="importDayPreview.length > 30" class="text-xs text-gray-400 mt-2 text-center">
+        <div v-if="importDayPreview.length > 30" class="text-xs mt-2 text-center" style="color: var(--color-faint)">
           仅显示前 30 条，共 {{ importDayPreview.length }} 条
         </div>
       </div>
@@ -820,39 +857,79 @@ async function confirmDayImport() {
       </template>
     </el-dialog>
 
-    <!-- 全局已修改日期清单对话框 -->
-    <el-dialog v-model="modifiedDialogVisible" title="所有已修改日期清单" width="720px">
+    <!-- 已修改日期：默认看当前年度，可切年份或看全部 -->
+    <el-dialog v-model="modifiedDialogVisible" title="已修改日期" width="780px">
       <div v-loading="modifiedLoading">
-        <div v-if="allModifiedDays.length === 0 && !modifiedLoading" class="py-8 text-center text-sm text-gray-400">
-          暂无已修改的日期
+        <!-- 年度筛选：年份逐年累积，用下拉而不是一排标签，年份再多也不会挤成一堆 -->
+        <div class="flex items-center gap-2 flex-wrap mb-3">
+          <span class="text-xs shrink-0" style="color: var(--color-muted)">年度</span>
+          <el-select v-model="modifiedYear" size="small" style="width: 180px">
+            <el-option
+              v-for="y in modifiedYearOptions"
+              :key="y"
+              :label="`${y} 年 · ${modifiedYearCount(y)} 天`"
+              :value="y"
+            />
+            <el-option
+              :label="`全部年份 · ${allModifiedDays.length} 天`"
+              :value="MODIFIED_ALL_YEARS"
+            />
+          </el-select>
+          <span class="ml-auto text-xs shrink-0" style="color: var(--color-muted)">
+            共 <span class="num font-semibold" style="color: var(--color-text)">{{ filteredModifiedDays.length }}</span> 天
+          </span>
         </div>
-        <template v-else>
-          <div class="mb-3 text-sm text-gray-500">共 <span class="num font-semibold text-gray-700">{{ allModifiedDays.length }}</span> 个已修改日期</div>
-          <el-table :data="allModifiedDays" size="small" max-height="480">
-            <el-table-column prop="date" label="日期" width="130" />
-            <el-table-column label="星期" width="80">
-              <template #default="{ row }">周{{ weekdayName(row.date) }}</template>
-            </el-table-column>
-            <el-table-column label="原性质" width="100">
-              <template #default="{ row }">
-                <span class="text-xs text-gray-400">{{ dayTypeLabel(row.default_type) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="当前性质" width="120">
-              <template #default="{ row }">
-                <span class="px-2 py-0.5 rounded text-xs font-medium" :class="dayTypeClass(row.day_type)">
-                  {{ dayTypeLabel(row.day_type) }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="节假日名称">
-              <template #default="{ row }">
-                <span v-if="row.remark" class="text-sm text-gray-700">{{ row.remark }}</span>
-                <span v-else class="text-gray-300">—</span>
-              </template>
-            </el-table-column>
-          </el-table>
-        </template>
+
+        <!-- 年度内各月分布：点有修改的月份直接跳到该月日历 -->
+        <div v-if="modifiedYear !== MODIFIED_ALL_YEARS" class="mb-3">
+          <div class="text-[11px] mb-1.5" style="color: var(--color-faint)">
+            {{ modifiedYear }} 年各月修改天数（点击月份可跳转到该月日历）
+          </div>
+          <div class="grid grid-cols-6 gap-1.5">
+            <button
+              v-for="(n, idx) in modifiedMonthStats"
+              :key="idx"
+              class="flex items-center justify-between px-2 py-1.5 rounded-md text-xs transition-colors"
+              :class="n > 0 ? 'bg-[#fdf8ee] hover:bg-[#f9edcf] cursor-pointer' : 'bg-[#f7f8fa] cursor-default'"
+              :disabled="n === 0"
+              :title="n > 0 ? `跳转到 ${modifiedYear} 年 ${idx + 1} 月（${n} 天已修改）` : `${idx + 1} 月无修改`"
+              @click="jumpToModifiedMonth(idx + 1)"
+            >
+              <span :style="n > 0 ? 'color: #71431a' : 'color: var(--color-faint)'">{{ idx + 1 }} 月</span>
+              <span class="num font-semibold" :style="n > 0 ? 'color: #ad6c1a' : 'color: var(--color-faint)'">{{ n }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="filteredModifiedDays.length === 0 && !modifiedLoading" class="py-8 text-center text-[13px]" style="color: var(--color-faint)">
+          {{
+            modifiedYear === MODIFIED_ALL_YEARS
+              ? "暂无已修改的日期"
+              : `${modifiedYear} 年暂无已修改的日期`
+          }}
+        </div>
+        <el-table v-else :data="filteredModifiedDays" size="small" max-height="440">
+          <el-table-column prop="date" label="日期" width="130" />
+          <el-table-column label="星期" width="80">
+            <template #default="{ row }">周{{ weekdayName(row.date) }}</template>
+          </el-table-column>
+          <el-table-column label="原性质" width="110">
+            <template #default="{ row }">
+              <span class="text-xs" style="color: var(--color-faint)">{{ dayTypeLabel(row.default_type) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="当前性质" width="130">
+            <template #default="{ row }">
+              <span class="day-badge" :class="'day-badge-' + row.day_type">{{ dayTypeLabel(row.day_type) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="节假日名称">
+            <template #default="{ row }">
+              <span v-if="row.remark" class="text-[13px]" style="color: var(--color-text-secondary)">{{ row.remark }}</span>
+              <span v-else style="color: var(--color-faint)">—</span>
+            </template>
+          </el-table-column>
+        </el-table>
       </div>
       <template #footer>
         <button class="btn-ghost" @click="modifiedDialogVisible = false">关闭</button>

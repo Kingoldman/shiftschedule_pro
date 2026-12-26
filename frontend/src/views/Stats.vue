@@ -7,7 +7,7 @@ import { statsApi } from '@/api/schedule'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
-const canEdit = computed(() => authStore.isLoggedIn)
+const canEdit = computed(() => authStore.canEdit)
 
 const statMode = ref('monthly')
 const currentYear = ref(dayjs().year())
@@ -26,6 +26,7 @@ const stats = ref({
   by_group: [],
   by_day_type: { workday: 0, weekend: 0, holiday: 0 },
   total_days: 0,
+  assignment_count: 0,
   period_label: '',
   period_range: '',
 })
@@ -142,10 +143,10 @@ function nextYear() { currentYear.value++ }
 function goThisYear() { currentYear.value = dayjs().year() }
 
 function totalCount(item) { return item.total || 0 }
-const sortColors = { workday: '#10b981', weekend: '#409eff', holiday: '#ef4444', total: '#f59e0b', freq: '#8b5cf6' }
+const sortColors = { workday: '#217b57', weekend: '#335c96', holiday: '#b6333a', total: '#ad6c1a', freq: '#3f4bd0' }
 function sortIconHtml(key) {
-  if (sortKey.value !== key) return `<span style="color:#c0c4cc">⇅</span>`
-  const color = sortColors[key] || '#409eff'
+  if (sortKey.value !== key) return `<span style="color:#cfd4dd">⇅</span>`
+  const color = sortColors[key] || '#3f4bd0'
   return sortOrder.value === 'asc'
     ? `<span style="color:${color};font-weight:bold">↑</span>`
     : `<span style="color:${color};font-weight:bold">↓</span>`
@@ -230,124 +231,113 @@ async function exportExcel() {
 </script>
 
 <template>
-  <div class="p-6 max-w-7xl mx-auto">
-    <div class="flex items-center justify-between mb-6">
+  <div class="page">
+    <div class="page-head">
       <div>
-        <div class="text-xs text-blue-600 font-mono tracking-[0.3em] uppercase mb-1">/ Stats</div>
-        <h1 class="font-display text-3xl font-semibold text-gray-800">值班统计</h1>
-        <p class="text-sm text-gray-500 mt-1">按员工、日期性质分类汇总值班次数与频率</p>
+        <h1 class="page-title">值班统计</h1>
+        <p class="page-desc">按员工、日期性质汇总值班次数与频率</p>
       </div>
       <button v-if="hasData && canEdit" class="btn-ghost" @click="exportExcel">
         <el-icon><Download /></el-icon>导出
       </button>
     </div>
 
-    <!-- 统计模式选择器 -->
-    <div class="card p-4 mb-6">
-      <div class="flex items-center gap-4 flex-wrap">
-        <div class="flex gap-1">
-          <button
-            v-for="opt in modeOptions"
-            :key="opt.value"
-            class="px-4 py-1.5 rounded-md text-sm font-medium transition-colors"
-            :class="statMode === opt.value
-              ? 'bg-blue-500 text-white'
-              : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
-            @click="statMode = opt.value"
-          >
-            {{ opt.label }}
-          </button>
-        </div>
+    <!-- 统计模式 + 周期导航 -->
+    <div class="toolbar">
+      <div class="seg">
+        <button
+          v-for="opt in modeOptions"
+          :key="opt.value"
+          class="seg-item"
+          :class="statMode === opt.value ? 'seg-item-active' : ''"
+          @click="statMode = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
 
-        <template v-if="statMode === 'monthly'">
-          <div class="h-6 w-px bg-gray-200"></div>
-          <div class="flex items-center gap-2">
-            <button class="btn-ghost px-2 py-1" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
-            <span class="font-display text-lg font-semibold num min-w-[120px] text-center">
-              {{ currentMonth.format('YYYY 年 M 月') }}
-            </span>
-            <button class="btn-ghost px-2 py-1" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
-            <button class="btn-ghost px-2 py-1 text-xs" @click="goThisMonth">本月</button>
-            <el-date-picker
-              v-model="monthPickerValue"
-              type="month"
-              format="YYYY 年 M 月"
-              placeholder="跳转"
-              :clearable="false"
-              size="small"
-              style="width: 130px"
-            />
-          </div>
-        </template>
+      <template v-if="statMode === 'monthly'">
+        <div class="divider-v"></div>
+        <button class="btn-ghost px-2" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
+        <span class="num text-[13px] font-semibold min-w-[96px] text-center" style="color: var(--color-text)">
+          {{ currentMonth.format('YYYY 年 M 月') }}
+        </span>
+        <button class="btn-ghost px-2" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost" @click="goThisMonth">本月</button>
+        <el-date-picker
+          v-model="monthPickerValue"
+          type="month"
+          format="YYYY 年 M 月"
+          placeholder="跳转"
+          :clearable="false"
+          size="small"
+          style="width: 128px"
+        />
+      </template>
 
-        <template v-if="statMode === 'yearly'">
-          <div class="h-6 w-px bg-gray-200"></div>
-          <div class="flex items-center gap-2">
-            <button class="btn-ghost px-2 py-1" @click="prevYear"><el-icon><ArrowLeft /></el-icon></button>
-            <span class="font-display text-lg font-semibold num min-w-[80px] text-center">{{ currentYear }} 年</span>
-            <button class="btn-ghost px-2 py-1" @click="nextYear"><el-icon><ArrowRight /></el-icon></button>
-            <button class="btn-ghost px-2 py-1 text-xs" @click="goThisYear">本年</button>
-            <el-date-picker
-              v-model="yearPickerValue"
-              type="year"
-              format="YYYY 年"
-              placeholder="跳转"
-              :clearable="false"
-              size="small"
-              style="width: 110px"
-            />
-          </div>
-        </template>
+      <template v-if="statMode === 'yearly'">
+        <div class="divider-v"></div>
+        <button class="btn-ghost px-2" @click="prevYear"><el-icon><ArrowLeft /></el-icon></button>
+        <span class="num text-[13px] font-semibold min-w-[72px] text-center" style="color: var(--color-text)">{{ currentYear }} 年</span>
+        <button class="btn-ghost px-2" @click="nextYear"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost" @click="goThisYear">本年</button>
+        <el-date-picker
+          v-model="yearPickerValue"
+          type="year"
+          format="YYYY 年"
+          placeholder="跳转"
+          :clearable="false"
+          size="small"
+          style="width: 108px"
+        />
+      </template>
 
-        <div class="ml-auto text-sm text-gray-500">
-          当前：<span class="font-medium text-gray-700">{{ periodLabel }}</span>
-        </div>
+      <div class="ml-auto text-xs" style="color: var(--color-muted)">
+        当前区间 <span class="font-medium" style="color: var(--color-text-secondary)">{{ periodLabel }}</span>
       </div>
     </div>
 
     <div v-loading="loading">
       <template v-if="hasData">
         <div class="card">
-          <div class="px-5 py-4 border-b border-gray-200 flex items-center justify-between flex-wrap gap-3">
+          <div class="flex items-center justify-between px-3.5 py-2.5 flex-wrap gap-3" style="border-bottom: 1px solid var(--color-border)">
             <div class="section-title">员工明细</div>
-            <div class="flex items-center gap-4 flex-wrap">
-              <div class="flex items-center gap-2 text-xs text-gray-500">
-                <span>频率计算：</span>
-                <div class="flex gap-1">
+            <div class="flex items-center gap-3 flex-wrap">
+              <div class="flex items-center gap-2 text-xs" style="color: var(--color-muted)">
+                <span>频率计算</span>
+                <div class="seg">
                   <button
                     v-for="opt in [
-                      { value: 'workday', label: '工作日(含调休补班)', color: '#10b981' },
-                      { value: 'weekend', label: '周末', color: '#409eff' },
-                      { value: 'holiday', label: '节假日', color: '#ef4444' },
+                      { value: 'workday', label: '工作日(含调休补班)', color: '#217b57' },
+                      { value: 'weekend', label: '周末', color: '#335c96' },
+                      { value: 'holiday', label: '节假日', color: '#b6333a' },
                     ]"
                     :key="opt.value"
-                    class="px-2 py-0.5 rounded text-xs font-medium transition-colors border"
-                    :class="freqTypes.includes(opt.value)
-                      ? 'text-white border-transparent'
-                      : 'bg-white text-gray-400 border-gray-200 hover:border-gray-300'"
-                    :style="freqTypes.includes(opt.value) ? { backgroundColor: opt.color, borderColor: opt.color } : {}"
+                    class="seg-item"
+                    :class="freqTypes.includes(opt.value) ? 'seg-item-active' : 'opacity-50'"
                     @click="toggleFreqType(opt.value)"
                   >
-                    {{ opt.label }}
+                    <span class="inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle" :style="{ backgroundColor: opt.color }"></span>{{ opt.label }}
                   </button>
                 </div>
               </div>
-              <div class="text-xs text-gray-400">
-                共 <span class="num font-semibold text-gray-600">{{ stats.total_days }}</span> 天排班
+              <div class="text-xs" style="color: var(--color-faint)">
+                共 <span class="num font-semibold" style="color: var(--color-text-secondary)">{{ stats.total_days }}</span> 天排班
+                <span v-if="stats.assignment_count"> · <span class="num font-semibold" style="color: var(--color-text-secondary)">{{ stats.assignment_count }}</span> 个值班项</span>
               </div>
             </div>
           </div>
-          <el-table :data="sortedEmployeeData" style="width: 100%" size="small" max-height="520">
+          <el-table :data="sortedEmployeeData" style="width: 100%" size="small" max-height="560">
             <el-table-column label="排名" type="index" width="60" align="center">
               <template #default="{ $index }">
-                <span class="num font-semibold" :class="$index < 3 ? 'text-blue-600' : 'text-gray-400'">
+                <span class="num" :class="$index < 3 ? 'font-semibold' : ''" :style="$index < 3 ? 'color: var(--color-primary)' : 'color: var(--color-faint)'">
                   {{ $index + 1 }}
                 </span>
               </template>
             </el-table-column>
             <el-table-column label="姓名" prop="name" width="80">
               <template #default="{ row }">
-                <span class="font-medium">{{ row.name }}</span>
+                <span class="font-medium" style="color: var(--color-text)">{{ row.name }}</span>
               </template>
             </el-table-column>
             <el-table-column align="center">
@@ -355,7 +345,7 @@ async function exportExcel() {
                 <span class="cursor-pointer select-none" :class="sortHeaderClass('workday')" @click="toggleSort('workday')">工作日(含调休补班) <span v-html="sortIconHtml('workday')"></span></span>
               </template>
               <template #default="{ row }">
-                <span class="num" :class="sortKey === 'workday' ? 'font-semibold text-green-600' : ''">{{ row.workday || 0 }}</span>
+                <span class="num" :class="sortKey === 'workday' ? 'font-semibold' : ''" :style="sortKey === 'workday' ? 'color: #217b57' : ''">{{ row.workday || 0 }}</span>
               </template>
             </el-table-column>
             <el-table-column align="center">
@@ -363,7 +353,7 @@ async function exportExcel() {
                 <span class="cursor-pointer select-none" :class="sortHeaderClass('weekend')" @click="toggleSort('weekend')">周末 <span v-html="sortIconHtml('weekend')"></span></span>
               </template>
               <template #default="{ row }">
-                <span class="num" :class="sortKey === 'weekend' ? 'font-semibold text-blue-600' : ''">{{ row.weekend || 0 }}</span>
+                <span class="num" :class="sortKey === 'weekend' ? 'font-semibold' : ''" :style="sortKey === 'weekend' ? 'color: #335c96' : ''">{{ row.weekend || 0 }}</span>
               </template>
             </el-table-column>
             <el-table-column align="center">
@@ -371,7 +361,7 @@ async function exportExcel() {
                 <span class="cursor-pointer select-none" :class="sortHeaderClass('holiday')" @click="toggleSort('holiday')">节假日 <span v-html="sortIconHtml('holiday')"></span></span>
               </template>
               <template #default="{ row }">
-                <span class="num" :class="sortKey === 'holiday' ? 'font-semibold text-red-500' : ''">{{ row.holiday || 0 }}</span>
+                <span class="num" :class="sortKey === 'holiday' ? 'font-semibold' : ''" :style="sortKey === 'holiday' ? 'color: #b6333a' : ''">{{ row.holiday || 0 }}</span>
               </template>
             </el-table-column>
             <el-table-column align="center">
@@ -379,7 +369,7 @@ async function exportExcel() {
                 <span class="cursor-pointer select-none" :class="sortHeaderClass('total')" @click="toggleSort('total')">合计 <span v-html="sortIconHtml('total')"></span></span>
               </template>
               <template #default="{ row }">
-                <span class="num" :class="sortKey === 'total' ? 'font-semibold text-amber-600' : 'font-semibold text-blue-600'">{{ totalCount(row) }}</span>
+                <span class="num font-semibold" :style="sortKey === 'total' ? 'color: #ad6c1a' : 'color: var(--color-text)'">{{ totalCount(row) }}</span>
               </template>
             </el-table-column>
             <el-table-column align="center" min-width="120">
@@ -387,10 +377,10 @@ async function exportExcel() {
                 <span class="cursor-pointer select-none" :class="sortHeaderClass('freq')" @click="toggleSort('freq')">{{ customFreqLabel }} <span v-html="sortIconHtml('freq')"></span></span>
               </template>
               <template #default="{ row }">
-                <span class="num text-sm font-semibold text-purple-600">
+                <span class="num text-[13px] font-semibold" style="color: var(--color-primary)">
                   {{ customFreq(row) === '-' ? '-' : `每${customFreq(row)}天` }}
                 </span>
-                <div class="text-[10px] text-gray-400">
+                <div class="text-[10px]" style="color: var(--color-faint)">
                   {{ (() => { const m={workday:'eligible_workday',weekend:'eligible_weekend',holiday:'eligible_holiday'}; let e=0,c=0; for(const t of freqTypes){e+=row[m[t]]||0;c+=row[t]||0} return e })() }}天统计 / {{ (() => { let c=0; for(const t of freqTypes) c+=row[t]||0; return c })() }}天值班
                 </div>
               </template>
@@ -399,10 +389,10 @@ async function exportExcel() {
         </div>
       </template>
 
-      <div v-else-if="!loading" class="card p-16 text-center">
-        <el-icon size="40" class="text-gray-300 mb-3"><DataAnalysis /></el-icon>
-        <div class="text-gray-500 mb-2">当前区间暂无排班数据</div>
-        <div class="text-xs text-gray-400">请先到「排班」页面生成并保存排班</div>
+      <div v-else-if="!loading" class="card p-14 text-center">
+        <el-icon size="28" class="mb-2" style="color: var(--color-faint)"><DataAnalysis /></el-icon>
+        <div class="text-[13px] mb-1" style="color: var(--color-text-secondary)">当前区间暂无排班数据</div>
+        <div class="text-xs" style="color: var(--color-faint)">请先到「排班管理」页面生成并保存排班</div>
       </div>
     </div>
   </div>

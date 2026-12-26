@@ -8,21 +8,27 @@ import * as XLSX from 'xlsx'
 import { useStaffStore } from '@/stores/staff'
 import { groupApi, employeeApi, accountApi } from '@/api/staff'
 import { useAuthStore } from '@/stores/auth'
-import { parseDateStr } from '@/utils/format'
 
 const staffStore = useStaffStore()
 const authStore = useAuthStore()
 
 const { groups, employees } = storeToRefs(staffStore)
-const selectedGroupId = ref(null) // null = 全部, -1 = 未分组/不值班
+const selectedGroupId = ref(null) // null = 全部, -1 = 未分组/不值班, -2 = 已删除（软删除，不再排班）
 const keyword = ref('')
 const loading = ref(false)
 
-// 是否可编辑（登录后才能编辑）
-const canEdit = computed(() => authStore.isLoggedIn)
+// 是否可编辑：仅管理员（未登录访客与员工账号只能查看）
+// 注意 authStore.role 未登录时默认返回 'admin'，必须同时判断 isLoggedIn
+const canEdit = computed(() => authStore.canEdit)
 
 // 过滤后的员工列表（按组顺序 + 组内排序）
 const filteredEmployees = computed(() => {
+  // 已删除视图：数据来自 include_deleted 列表，与在册员工分开，互不污染
+  if (selectedGroupId.value === -2) {
+    let gone = deletedEmployees.value
+    if (keyword.value) gone = gone.filter((e) => e.name.includes(keyword.value))
+    return [...gone].sort((a, b) => (b.deleted_at || '').localeCompare(a.deleted_at || ''))
+  }
   let list = employees.value
   if (selectedGroupId.value === -1) {
     list = list.filter((e) => !e.group_id || e.state === 0)
@@ -47,11 +53,36 @@ const unassignedCount = computed(() =>
   employees.value.filter((e) => !e.group_id || e.state === 0).length
 )
 
+// ===== 已删除（软删除）人员 =====
+// 删除员工只打 deleted_at 标记，保留 id 供历史排班统计追溯（见后端 employees.py 说明）。
+// 「删除」只是从人员列表移出、不再参与排班，不代表离职。
+// 列表默认只取在册；这里单独取一份含已删除的名单，供「已删除」视图、恢复、彻底删除使用。
+const deletedEmployees = ref([])
+
+async function loadDeleted() {
+  try {
+    const all = await employeeApi.list({ include_deleted: true })
+    deletedEmployees.value = (all || []).filter((e) => e.deleted_at)
+  } catch {
+    deletedEmployees.value = []
+  }
+}
+
+function fmtDeletedAt(iso) {
+  return iso ? dayjs(iso).format('YYYY-MM-DD') + ' 删除' : '已删除'
+}
+
 // ===== 员工自助账号 =====
 // employee_id -> { username, is_active, last_login_at }
 const accountMap = ref({})
 
 async function loadAccounts() {
+  // 自助账号列表是管理员专属接口（员工访问会 403 并触发拦截器误报「登录过期」），
+  // 只读查看时不请求；账号列本身也按 canEdit 隐藏
+  if (!canEdit.value) {
+    accountMap.value = {}
+    return
+  }
   try {
     const list = await accountApi.list()
     const map = {}
@@ -139,7 +170,7 @@ async function loadData() {
   loading.value = true
   try {
     await staffStore.loadAll()
-    await loadAccounts()
+    await Promise.all([loadAccounts(), loadDeleted()])
   } finally {
     loading.value = false
   }
@@ -150,13 +181,15 @@ async function refreshData() {
   loading.value = true
   try {
     await staffStore.refresh()
-    await loadAccounts()
+    await Promise.all([loadAccounts(), loadDeleted()])
   } finally {
     loading.value = false
   }
 }
 
-onMounted(loadData)
+onMounted(() => {
+  loadData()
+})
 
 /* ===== 组管理 ===== */
 const groupDialogVisible = ref(false)
@@ -259,6 +292,80 @@ async function onGroupDragEnd() {
   }
 }
 
+/* ===== 批量调整组顺序（序号直达 / 置顶置底，一次保存） =====
+   拖拽只适合小幅微调；组多时要跨十几位挪一个组非常费劲。
+   这里把组按当前顺序列成清单：直接改「序号」就把该组插到那一位置（其余顺延），
+   也可用 ↑ ↓ 微调或 ⤒ ⤓ 置顶/置底，最后统一保存（一次 batchSort）。 */
+const groupOrderDialogVisible = ref(false)
+const groupOrderSaving = ref(false)
+const groupOrderDraft = ref([])       // [{ id, name, employee_count }] 按草稿顺序排列
+const groupOrderOriginalIds = ref([]) // 打开时的顺序，用于判断有无改动
+
+const groupOrderDirty = computed(() => {
+  const a = groupOrderOriginalIds.value
+  const b = groupOrderDraft.value.map((g) => g.id)
+  return a.length !== b.length || a.some((id, i) => id !== b[i])
+})
+
+function openGroupOrderDialog() {
+  if (!canEdit.value) return
+  groupOrderDraft.value = groups.value
+    .slice()
+    .sort((a, b) => (a.order_id || 0) - (b.order_id || 0))
+    .map((g) => ({ id: g.id, name: g.name, employee_count: g.employee_count || 0 }))
+  groupOrderOriginalIds.value = groupOrderDraft.value.map((g) => g.id)
+  groupOrderDialogVisible.value = true
+}
+
+// 把第 index 行（0 基）移动到第 target 位（1 基）；其余自动顺延重编号
+function moveGroupTo(index, target) {
+  const arr = groupOrderDraft.value
+  const item = arr[index]
+  if (!item) return
+  const t = Math.max(1, Math.min(Number(target) || index + 1, arr.length)) - 1
+  if (t === index) return
+  arr.splice(index, 1)
+  arr.splice(t, 0, item)
+}
+
+function moveGroupStep(index, delta) {
+  moveGroupTo(index, index + 1 + delta)
+}
+
+function moveGroupTop(index) {
+  moveGroupTo(index, 1)
+}
+
+function moveGroupBottom(index) {
+  moveGroupTo(index, groupOrderDraft.value.length)
+}
+
+function resetGroupOrderDraft() {
+  const order = new Map(groupOrderOriginalIds.value.map((id, i) => [id, i]))
+  groupOrderDraft.value.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
+}
+
+async function saveGroupOrder() {
+  if (!canEdit.value || groupOrderSaving.value) return
+  groupOrderSaving.value = true
+  try {
+    const items = groupOrderDraft.value.map((g, i) => ({ id: g.id, order_id: i + 1 }))
+    await groupApi.batchSort(items)
+    const pos = new Map(items.map((it) => [it.id, it.order_id]))
+    groups.value.forEach((g) => {
+      if (pos.has(g.id)) g.order_id = pos.get(g.id)
+    })
+    groups.value.sort((a, b) => (a.order_id || 0) - (b.order_id || 0))
+    groupOrderDialogVisible.value = false
+    ElMessage.success(`组顺序已保存（共 ${items.length} 个组）`)
+    await refreshData()
+  } catch (e) {
+    console.error('保存组顺序失败:', e)
+  } finally {
+    groupOrderSaving.value = false
+  }
+}
+
 /* ===== 员工管理 ===== */
 const empDialogVisible = ref(false)
 const empForm = ref({ id: null, name: '', group_id: null, state: 1, order_id: 1 })
@@ -292,11 +399,20 @@ watch(() => empForm.value.group_id, (newGid, oldGid) => {
   empForm.value.order_id = count + 1
 })
 
-// 组内序号上限：编辑时为组内现有人数，新建时为组内人数+1
+// 组内序号上限：新建或「从别处调入本组」时可排到末尾（组内人数 + 1）；
+// 只有本人已在该组内时才是组内人数。
+//
+// 【易错点】原实现按 `empForm.id ? count : count + 1` 判断，把「编辑时换了组」
+// 当成了「编辑时留在原组」，导致把一个未分组的人调进 2 人组时上限被压成 2：
+// 序号显示 2 且无法再加，保存后还会把原 2 号挤到 3 号，而不是追加到末尾。
 const empMaxOrder = computed(() => {
-  if (!empForm.value.group_id) return 1
-  const count = employees.value.filter(e => e.group_id === empForm.value.group_id && e.state === 1).length
-  return empForm.value.id ? count : count + 1
+  const gid = empForm.value.group_id
+  if (!gid) return 1
+  const count = employees.value.filter(e => e.group_id === gid && e.state === 1).length
+  const alreadyInGroup = empForm.value.id
+    ? employees.value.some(e => e.id === empForm.value.id && e.group_id === gid && e.state === 1)
+    : false
+  return alreadyInGroup ? count : count + 1
 })
 
 function openEmpDialog(emp = null) {
@@ -392,15 +508,46 @@ async function saveEmp() {
       }
       ElMessage.success('已更新')
     } else {
+      // 新建前预检姓名：在册重名直接拦下；存在同名已删除人员时问是否「接续历史」。
+      // 为什么要问：删除是软删除、保留 id，历史排班记录按 id 匹配——
+      // 接续则复用原 id，历史统计自动合并；不接续则另起新记录，两段统计分开。
+      const name = empForm.value.name.trim()
+      const chk = await employeeApi.checkName(name)
+      if (chk.active) {
+        ElMessage.warning('姓名已存在，请修改后重试')
+        return
+      }
+      let restoreId = null
+      if (chk.deleted) {
+        const when = chk.deleted.deleted_at ? dayjs(chk.deleted.deleted_at).format('YYYY-MM-DD') : ''
+        try {
+          await ElMessageBox.confirm(
+            `已存在同名已删除人员「${name}」${when ? `（${when} 删除）` : ''}。\n\n接续历史：复用同一条人员记录，历史排班统计自动合并到此人。\n新建独立人员：另起新记录，与历史统计分开。`,
+            '发现同名已删除人员',
+            {
+              confirmButtonText: '接续历史',
+              cancelButtonText: '新建独立人员',
+              distinguishCancelAndClose: true,
+              type: 'warning',
+            }
+          )
+          restoreId = chk.deleted.id
+        } catch (act) {
+          if (act === 'close') return
+          // 选择「新建独立人员」：restoreId 保持 null
+        }
+      }
+
       // 新建：先以末位创建，再用 batchSort 调整到目标位置
       const targetEmps = groupId
         ? employees.value.filter(e => e.group_id === groupId && e.state === 1).sort((a, b) => (a.order_id || 0) - (b.order_id || 0))
         : []
       const created = await employeeApi.create({
-        name: empForm.value.name,
+        name,
         group_id: groupId,
         state,
         order_id: targetEmps.length + 1,
+        ...(restoreId ? { restore_id: restoreId } : {}),
       })
       // 目标位置不在末位时重排
       if (groupId && newOrderId < targetEmps.length + 1) {
@@ -409,7 +556,7 @@ async function saveEmp() {
         const sortItems = newOrdering.map((e, i) => ({ id: e.id, order_id: i + 1, group_id: groupId }))
         await employeeApi.batchSort(sortItems)
       }
-      ElMessage.success('已新增')
+      ElMessage.success(restoreId ? '已接续历史并恢复在职' : '已新增')
     }
     empDialogVisible.value = false
     await refreshData()
@@ -440,7 +587,11 @@ async function renumberGroup(groupId, excludeId = null) {
 async function deleteEmp(emp) {
   if (!canEdit.value) return
   try {
-    await ElMessageBox.confirm(`确认删除员工「${emp.name}」？`, '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(
+      `确认删除「${emp.name}」？\n\n删除后将从人员列表移出、不再参与排班，其历史排班记录与统计仍会保留；\n可在「已删除」中恢复，或彻底删除。`,
+      '删除确认',
+      { type: 'warning' }
+    )
     const oldGroupId = emp.group_id
     await employeeApi.remove(emp.id)
     // 删除后重排原组，保持序号连续
@@ -448,6 +599,41 @@ async function deleteEmp(emp) {
     ElMessage.success('已删除')
     await refreshData()
   } catch (e) { console.error('操作失败:', e) }
+}
+
+async function restoreEmp(emp) {
+  if (!canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      `将「${emp.name}」恢复到人员列表？\n\n会复用原人员记录，历史排班统计自动接续；恢复后请为其重新分配组。`,
+      '恢复人员',
+      { type: 'info' }
+    )
+    await employeeApi.restore(emp.id)
+    ElMessage.success('已恢复')
+    selectedGroupId.value = null
+    await refreshData()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') console.error('操作失败:', e)
+  }
+}
+
+// 彻底删除：从人员表移除，不可恢复；历史排班快照里仍留有当时的 id/姓名，统计记录不受影响。
+// 需要二次确认，确认框明确写出「不可恢复」与「统计仍保留」，避免误以为会丢历史。
+async function purgeEmp(emp) {
+  if (!canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      `彻底删除「${emp.name}」？此操作不可恢复。\n\n人员记录将从名单中永久移除，以后无法再恢复或接续；\n历史排班记录与统计仍按原快照保留，个人查询里仍能查到。`,
+      '彻底删除',
+      { type: 'warning', confirmButtonText: '彻底删除', cancelButtonText: '取消' }
+    )
+    await employeeApi.purge(emp.id)
+    ElMessage.success('已彻底删除')
+    await refreshData()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') console.error('操作失败:', e)
+  }
 }
 
 async function toggleState(emp) {
@@ -771,15 +957,19 @@ async function confirmImport() {
 </script>
 
 <template>
-  <div class="p-6 max-w-7xl mx-auto">
+  <div class="page">
     <!-- 页头 -->
-    <div class="flex items-center justify-between mb-6">
+    <div class="page-head">
       <div>
-        <div class="text-xs text-blue-600 font-mono tracking-[0.3em] uppercase mb-1">/ Staff</div>
-        <h1 class="font-display text-3xl font-semibold text-gray-800">人员管理</h1>
-        <p class="text-sm text-gray-500 mt-1">管理值班组与员工，拖拽可调整排序</p>
+        <h1 class="page-title">人员管理</h1>
+        <p class="page-desc">
+          {{ canEdit ? '管理值班组与员工，拖拽组标签或「批量调整顺序」可调整轮转顺序' : '查看值班组与人员名单（只读）' }}
+        </p>
       </div>
-      <div v-if="canEdit" class="flex gap-2">
+      <div v-if="canEdit" class="flex items-center gap-1.5 flex-wrap">
+        <button class="btn-ghost" @click="$router.push('/rules')">
+          <el-icon><Operation /></el-icon>排班规则
+        </button>
         <button class="btn-ghost" @click="exportStaffStatus">
           <el-icon><Download /></el-icon>导出
         </button>
@@ -789,82 +979,118 @@ async function confirmImport() {
         <button class="btn-ghost" @click="batchRenameGroups">
           <el-icon><EditPen /></el-icon>一键命名
         </button>
-        <button class="btn-primary" @click="openGroupDialog()">
+        <button class="btn-ghost" @click="openGroupDialog()">
           <el-icon><Plus /></el-icon>新建组
         </button>
-        <button class="btn-primary" @click="openEmpDialog()">
+        <button class="btn-ghost" @click="openEmpDialog()">
           <el-icon><Plus /></el-icon>新增员工
         </button>
       </div>
     </div>
 
-    <!-- 组选择器：分层标签，含顺序号和编辑/删除 -->
-    <div class="card p-4 mb-6">
-      <div class="flex items-center gap-2 mb-2">
-        <span class="text-xs text-gray-500 mr-1">筛选：</span>
-        <button
-          class="px-3 py-1 rounded-md text-sm transition-colors"
-          :class="selectedGroupId === null ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
-          @click="selectedGroupId = null"
-        >
-          全部 <span class="num text-xs ml-1">({{ employees.length }})</span>
-        </button>
-        <button
-          class="px-3 py-1 rounded-md text-sm transition-colors"
-          :class="selectedGroupId === -1 ? 'bg-red-500 text-white' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'"
-          @click="selectedGroupId = -1"
-        >
-          未分组/不值班 <span class="num text-xs ml-1">({{ unassignedCount }})</span>
-        </button>
-      </div>
-      <div v-if="groups.length > 0" class="flex items-center gap-2 flex-wrap">
-        <span class="text-xs text-gray-400 mr-1">组：</span>
-        <draggable
-          v-model="groups"
-          item-key="id"
-          class="flex flex-wrap gap-2"
-          :disabled="!canEdit"
-          @end="onGroupDragEnd"
-        >
-          <template #item="{ element, index }">
-            <div
-              class="px-3 py-1 rounded-md text-sm transition-colors flex items-center gap-1.5 group relative"
-              :class="selectedGroupId === element.id ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
-              @click="selectedGroupId = element.id"
-            >
-              <!-- 顺序号 -->
-              <span class="num text-[10px] opacity-50 font-semibold">{{ element.order_id }}</span>
-              <!-- 拖拽手柄 -->
-              <span v-if="canEdit" class="cursor-grab active:cursor-grabbing opacity-40 group-hover:opacity-70">⋮⋮</span>
-              <!-- 组名 + 人数 -->
-              <span>{{ element.name }}</span>
-              <span class="num text-xs opacity-70">({{ element.employee_count }})</span>
-              <!-- 编辑/删除按钮（hover 时显示） -->
-              <template v-if="canEdit">
-                <span
-                  class="ml-0.5 opacity-0 group-hover:opacity-70 hover:!opacity-100 cursor-pointer"
-                  @click.stop="openGroupDialog(element)"
-                >✎</span>
-                <span
-                  class="opacity-0 group-hover:opacity-70 hover:!opacity-100 cursor-pointer text-red-400"
-                  @click.stop="deleteGroup(element)"
-                >×</span>
-              </template>
-            </div>
-          </template>
-        </draggable>
+    <!-- 只读查看提示：员工账号登录后不显示任何写入口 -->
+    <div v-if="!canEdit" class="notice notice-info">
+      <el-icon class="mt-0.5 shrink-0"><View /></el-icon>
+      <span>
+        <span class="font-semibold">只读查看</span> · 当前为员工账号，仅可查看组与人员信息；新建、导入、调整顺序、编辑与删除需管理员操作
+      </span>
+    </div>
+
+    <!-- 组筛选：全部 / 未分组 / 各组（可拖拽排序） -->
+    <div class="toolbar items-start">
+      <span class="toolbar-label pt-1">筛选</span>
+      <div class="flex-1 min-w-0">
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <button
+            class="px-2.5 py-1 rounded-md text-[13px] transition-colors"
+            :class="selectedGroupId === null ? 'bg-[#eef1fe] text-[#3f4bd0] font-semibold' : 'text-[#3f4652] hover:bg-[#f7f8fa]'"
+            @click="selectedGroupId = null"
+          >
+            全部 <span class="num text-xs opacity-60">{{ employees.length }}</span>
+          </button>
+          <button
+            class="px-2.5 py-1 rounded-md text-[13px] transition-colors"
+            :class="selectedGroupId === -1 ? 'bg-[#fdf2f2] text-[#b6333a] font-semibold' : 'text-[#6f7785] hover:bg-[#f7f8fa]'"
+            @click="selectedGroupId = -1"
+          >
+            未分组 / 不值班 <span class="num text-xs opacity-60">{{ unassignedCount }}</span>
+          </button>
+          <button
+            class="px-2.5 py-1 rounded-md text-[13px] transition-colors"
+            :class="selectedGroupId === -2 ? 'bg-[#eef1fe] text-[#3f4bd0] font-semibold' : 'text-[#6f7785] hover:bg-[#f7f8fa]'"
+            @click="selectedGroupId = -2"
+          >
+            已删除 <span class="num text-xs opacity-60">{{ deletedEmployees.length }}</span>
+          </button>
+        </div>
+        <!-- 选中「未分组 / 不值班」时不再展示组标签：这一档看的正是没有组的人，
+             再摆一排组标签既冗余又自相矛盾（曾被反馈"点了未分组，组还在"）。 -->
+        <div v-if="selectedGroupId === -1" class="text-xs mt-1.5" style="color: var(--color-faint)">
+          当前只显示未分组 / 不值班人员；点击「全部」可回到各组视图并调整组顺序。
+        </div>
+        <div v-else-if="selectedGroupId === -2" class="text-xs mt-1.5" style="color: var(--color-faint)">
+          这里只显示已删除的人员（不再参与排班，并非离职）：历史排班统计仍按原记录保留，自助账号已停用；可「恢复」回人员列表，也可「彻底删除」（会再确认）。
+        </div>
+        <div v-if="groups.length > 0 && selectedGroupId !== -1 && selectedGroupId !== -2" class="flex items-start gap-1.5 mt-1.5">
+          <span class="toolbar-label pt-1">组</span>
+          <draggable
+            v-model="groups"
+            item-key="id"
+            class="flex flex-wrap gap-1.5"
+            :disabled="!canEdit"
+            @end="onGroupDragEnd"
+          >
+            <template #item="{ element }">
+              <div
+                class="px-2 py-1 rounded-md text-[13px] transition-colors flex items-center gap-1.5 group cursor-pointer"
+                :class="selectedGroupId === element.id
+                  ? 'bg-[#eef1fe] text-[#3f4bd0] font-semibold'
+                  : 'bg-[#f7f8fa] text-[#3f4652] hover:bg-[#eff1f5]'"
+                @click="selectedGroupId = element.id"
+              >
+                <span class="num text-[10px] opacity-50 font-semibold">{{ element.order_id }}</span>
+                <span v-if="canEdit" class="cursor-grab active:cursor-grabbing opacity-30 group-hover:opacity-60 text-xs">⋮⋮</span>
+                <span>{{ element.name }}</span>
+                <span class="num text-xs opacity-60">{{ element.employee_count }}</span>
+                <template v-if="canEdit">
+                  <span
+                    class="opacity-0 group-hover:opacity-60 hover:!opacity-100 cursor-pointer text-xs"
+                    @click.stop="openGroupDialog(element)"
+                  >✎</span>
+                  <span
+                    class="opacity-0 group-hover:opacity-60 hover:!opacity-100 cursor-pointer text-xs"
+                    style="color: var(--color-danger)"
+                    @click.stop="deleteGroup(element)"
+                  >×</span>
+                </template>
+              </div>
+            </template>
+          </draggable>
+          <button
+            v-if="canEdit && groups.length > 1"
+            class="px-2 py-1 rounded-md text-xs transition-colors shrink-0"
+            style="color: var(--color-muted); border: 1px dashed var(--color-border-strong)"
+            title="组多时拖拽太费劲：按序号一次重排全部组"
+            @click="openGroupOrderDialog"
+          >
+            批量调整顺序
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- 员工列表 -->
     <div class="card">
-      <div class="px-5 py-4 border-b border-gray-200 flex items-center justify-between">
-        <div class="section-title">员工列表</div>
+      <div class="flex items-center justify-between gap-3 px-3.5 py-2.5" style="border-bottom: 1px solid var(--color-border)">
+        <div class="section-title">
+          员工列表
+          <span class="num text-xs font-normal ml-1" style="color: var(--color-faint)">{{ filteredEmployees.length }}</span>
+        </div>
         <el-input
           v-model="keyword"
           placeholder="搜索姓名"
           size="small"
-          class="w-48"
+          class="w-44"
           clearable
         >
           <template #prefix><el-icon><Search /></el-icon></template>
@@ -876,61 +1102,57 @@ async function confirmImport() {
         v-loading="loading"
         style="width: 100%"
         row-key="id"
-        max-height="520"
+        max-height="560"
         :border="false"
       >
-        <el-table-column label="姓名" prop="name" min-width="100">
+        <el-table-column label="姓名" prop="name" min-width="120">
           <template #default="{ row }">
-            <span class="font-medium">{{ row.name }}</span>
+            <span class="font-medium" :style="row.deleted_at ? 'color: var(--color-faint)' : 'color: var(--color-text)'">{{ row.name }}</span>
+            <span v-if="row.deleted_at" class="text-[11px] ml-1.5" style="color: var(--color-faint)">{{ fmtDeletedAt(row.deleted_at) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="组序号" min-width="80" align="center">
           <template #default="{ row }">
-            <span v-if="groupOrderId(row.group_id)" class="num text-sm">{{ groupOrderId(row.group_id) }}</span>
-            <span v-else class="text-gray-300">-</span>
+            <span v-if="groupOrderId(row.group_id)" class="num text-[13px]">{{ groupOrderId(row.group_id) }}</span>
+            <span v-else style="color: var(--color-faint)">-</span>
           </template>
         </el-table-column>
         <el-table-column label="所属组" min-width="140">
           <template #default="{ row }">
-            <span class="text-sm">{{ groupName(row.group_id) }}</span>
+            <span class="text-[13px]" style="color: var(--color-text-secondary)">{{ groupName(row.group_id) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="组内序号" min-width="90" align="center">
           <template #default="{ row }">
-            <span v-if="row.group_id && row.state === 1" class="num text-sm">{{ row.order_id }}</span>
-            <span v-else class="text-gray-300">-</span>
+            <span v-if="row.group_id && row.state === 1" class="num text-[13px]">{{ row.order_id }}</span>
+            <span v-else style="color: var(--color-faint)">-</span>
           </template>
         </el-table-column>
         <el-table-column label="状态" min-width="100">
           <template #default="{ row }">
+            <span v-if="row.deleted_at" class="pill pill-danger">已删除</span>
             <button
-              v-if="canEdit"
-              class="px-2 py-0.5 rounded text-xs font-medium transition-colors"
-              :class="row.state === 1
-                ? 'bg-green-100 text-green-700 hover:bg-green-200'
-                : 'bg-gray-100 text-gray-500 hover:bg-gray-200'"
+              v-else-if="canEdit"
+              class="pill cursor-pointer transition-colors"
+              :class="row.state === 1 ? 'pill-success' : 'pill-neutral'"
               @click="toggleState(row)"
             >
               {{ row.state === 1 ? '值班' : '不值班' }}
             </button>
-            <span
-              v-else
-              class="px-2 py-0.5 rounded text-xs font-medium"
-              :class="row.state === 1 ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'"
-            >
+            <span v-else class="pill" :class="row.state === 1 ? 'pill-success' : 'pill-neutral'">
               {{ row.state === 1 ? '值班' : '不值班' }}
             </span>
           </template>
         </el-table-column>
         <el-table-column v-if="canEdit" label="自助账号" min-width="130" align="center">
           <template #default="{ row }">
+            <span v-if="row.deleted_at" class="text-xs" style="color: var(--color-faint)">已停用</span>
             <button
-              class="px-2 py-0.5 rounded text-xs font-medium transition-colors"
+              v-else
+              class="pill cursor-pointer transition-colors"
               :class="accountOf(row.id)
-                ? (accountOf(row.id).is_active
-                  ? 'bg-blue-100 text-blue-700 hover:bg-blue-200'
-                  : 'bg-gray-100 text-gray-500 hover:bg-gray-200')
-                : 'bg-gray-50 text-gray-400 border border-dashed border-gray-300 hover:bg-gray-100'"
+                ? (accountOf(row.id).is_active ? 'pill-primary' : 'pill-neutral')
+                : 'pill-neutral opacity-70'"
               @click="openAccountDialog(row)"
             >
               <template v-if="accountOf(row.id)">
@@ -942,28 +1164,111 @@ async function confirmImport() {
         </el-table-column>
         <el-table-column v-if="canEdit" label="操作" min-width="180" align="right">
           <template #default="{ row }">
-            <el-button text size="small" @click="openAccountDialog(row)">
-              <el-icon><Key /></el-icon>账号
-            </el-button>
-            <el-button text size="small" @click="openEmpDialog(row)">
-              <el-icon><Edit /></el-icon>编辑
-            </el-button>
-            <el-button text size="small" type="danger" @click="deleteEmp(row)">
-              <el-icon><Delete /></el-icon>删除
-            </el-button>
+            <template v-if="row.deleted_at">
+              <button class="btn-quiet" @click="restoreEmp(row)">
+                <el-icon><RefreshLeft /></el-icon>恢复
+              </button>
+              <button class="btn-danger-ghost" @click="purgeEmp(row)">
+                <el-icon><Delete /></el-icon>彻底删除
+              </button>
+            </template>
+            <template v-else>
+              <button class="btn-quiet" @click="openAccountDialog(row)">
+                <el-icon><Key /></el-icon>账号
+              </button>
+              <button class="btn-quiet" @click="openEmpDialog(row)">
+                <el-icon><Edit /></el-icon>编辑
+              </button>
+              <button class="btn-danger-ghost" @click="deleteEmp(row)">
+                <el-icon><Delete /></el-icon>删除
+              </button>
+            </template>
           </template>
         </el-table-column>
       </el-table>
 
-      <div v-if="!loading && filteredEmployees.length === 0" class="py-16 text-center text-gray-400 text-sm">
-        <el-icon size="32" class="mb-2"><UserFilled /></el-icon>
-        <div>暂无员工，点击右上角「新增员工」开始</div>
+      <div v-if="!loading && filteredEmployees.length === 0" class="py-14 text-center text-[13px]" style="color: var(--color-faint)">
+        <el-icon size="28" class="mb-2"><UserFilled /></el-icon>
+        <div v-if="selectedGroupId === -2">暂无已删除人员</div>
+        <div v-else>暂无员工，点击右上角「新增员工」开始</div>
       </div>
     </div>
 
+    <!-- 批量调整组顺序（组多时替代拖拽） -->
+    <el-dialog v-model="groupOrderDialogVisible" title="批量调整顺序" width="560px" :close-on-click-modal="false">
+      <div class="text-xs mb-2 leading-relaxed" style="color: var(--color-muted)">
+        按当前轮转顺序列出全部组。直接改「序号」并回车，该组会插到该位置、其余组自动顺延；
+        也可以用 ↑ ↓ 微调，或用 ⤒ / ⤓ 置顶、置底。改完点「保存顺序」一次生效。
+      </div>
+      <div class="rounded-md overflow-hidden" style="border: 1px solid var(--color-border)">
+        <div
+          class="grid items-center text-xs px-3 py-2 bg-[#f7f8fa]"
+          style="grid-template-columns: 64px 1fr 56px 156px; color: var(--color-muted); border-bottom: 1px solid var(--color-border)"
+        >
+          <div>序号</div>
+          <div>组名</div>
+          <div class="text-center">人数</div>
+          <div class="text-right">快速调整</div>
+        </div>
+        <div class="max-h-[52vh] overflow-y-auto">
+          <div
+            v-for="(g, idx) in groupOrderDraft"
+            :key="g.id"
+            class="grid items-center px-3 py-1.5 text-[13px]"
+            :style="{
+              gridTemplateColumns: '64px 1fr 56px 156px',
+              borderTop: idx ? '1px solid var(--color-surface-sunken)' : 'none',
+            }"
+          >
+            <div>
+              <el-input-number
+                :model-value="idx + 1"
+                :min="1"
+                :max="groupOrderDraft.length"
+                :controls="false"
+                size="small"
+                class="order-num-input"
+                @change="(v) => moveGroupTo(idx, v)"
+              />
+            </div>
+            <div class="truncate pr-2 font-medium" style="color: var(--color-text)">{{ g.name }}</div>
+            <div class="num text-center text-xs" style="color: var(--color-muted)">{{ g.employee_count }}</div>
+            <div class="flex items-center justify-end gap-1">
+              <button class="row-move-btn" :disabled="idx === 0" title="置顶（移到第 1 位）" @click="moveGroupTop(idx)">
+                <el-icon><Top /></el-icon>
+              </button>
+              <button class="row-move-btn" :disabled="idx === 0" title="上移一位" @click="moveGroupStep(idx, -1)">
+                <el-icon><ArrowUp /></el-icon>
+              </button>
+              <button class="row-move-btn" :disabled="idx === groupOrderDraft.length - 1" title="下移一位" @click="moveGroupStep(idx, 1)">
+                <el-icon><ArrowDown /></el-icon>
+              </button>
+              <button class="row-move-btn" :disabled="idx === groupOrderDraft.length - 1" title="置底（移到末位）" @click="moveGroupBottom(idx)">
+                <el-icon><Bottom /></el-icon>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-between gap-3">
+          <div class="text-xs" style="color: var(--color-muted)">
+            共 {{ groupOrderDraft.length }} 个组<span v-if="groupOrderDirty" style="color: var(--color-warning)"> · 顺序已改动，尚未保存</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button class="btn-ghost" :disabled="!groupOrderDirty" @click="resetGroupOrderDraft">还原</button>
+            <button class="btn-ghost" @click="groupOrderDialogVisible = false">取消</button>
+            <button class="btn-primary" :disabled="!groupOrderDirty || groupOrderSaving" @click="saveGroupOrder">
+              {{ groupOrderSaving ? '保存中...' : '保存顺序' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
     <!-- 组编辑弹窗 -->
     <el-dialog v-model="groupDialogVisible" :title="groupDialogTitle" width="400px">
-      <el-form label-width="80px">
+      <el-form label-position="top">
         <el-form-item label="组名">
           <el-input v-model="groupForm.name" placeholder="如：第一组" />
         </el-form-item>
@@ -975,7 +1280,7 @@ async function confirmImport() {
             controls-position="right"
             style="width: 100%"
           />
-          <div class="text-xs text-gray-400 mt-1">修改序号将按插入方式调整，其他组序号依次递补</div>
+          <div class="text-xs mt-1" style="color: var(--color-faint)">修改序号将按插入方式调整，其他组序号依次递补</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -986,7 +1291,7 @@ async function confirmImport() {
 
     <!-- 员工编辑弹窗 -->
     <el-dialog v-model="empDialogVisible" :title="empDialogTitle" width="440px">
-      <el-form label-width="80px">
+      <el-form label-position="top">
         <el-form-item label="姓名" required>
           <el-input v-model="empForm.name" placeholder="请输入姓名" />
         </el-form-item>
@@ -1003,7 +1308,7 @@ async function confirmImport() {
             controls-position="right"
             style="width: 100%"
           />
-          <div class="text-xs text-gray-400 mt-1">修改序号将按插入方式调整，组内其他成员序号依次递补</div>
+          <div class="text-xs mt-1" style="color: var(--color-faint)">修改序号将按插入方式调整，组内其他成员序号依次递补</div>
         </el-form-item>
         <el-form-item label="参与值班">
           <el-switch v-model="empForm.state" :active-value="1" :inactive-value="0" />
@@ -1021,7 +1326,7 @@ async function confirmImport() {
       :title="accTarget ? `自助账号 · ${accTarget.name}` : '自助账号'"
       width="440px"
     >
-      <el-form label-width="90px">
+      <el-form label-position="top">
         <el-form-item label="登录账号" required>
           <el-input v-model="accForm.username" placeholder="用于员工登录，2-30 位" />
         </el-form-item>
@@ -1037,86 +1342,96 @@ async function confirmImport() {
           <el-switch v-model="accForm.is_active" />
         </el-form-item>
       </el-form>
-      <div class="text-xs text-gray-400 -mt-2 mb-2 pl-2">
-        员工账号只能查看本人值班安排，无法进入排班与统计页面。
-        重置密码会使其已登录的会话立即失效。
+      <div class="notice">
+        员工账号只能查看本人值班安排，无法进入排班与统计页面。重置密码会使其已登录的会话立即失效。
       </div>
       <template #footer>
-        <button
-          v-if="accountOf(accTarget?.id)"
-          class="btn-danger mr-auto"
-          @click="removeAccount"
-        >
-          <el-icon><Delete /></el-icon>注销账号
-        </button>
-        <button class="btn-ghost" @click="accDialogVisible = false">取消</button>
-        <button class="btn-primary ml-2" :disabled="accSaving" @click="saveAccount">
-          {{ accSaving ? '保存中...' : '保存' }}
-        </button>
+        <div class="flex items-center justify-between">
+          <button
+            v-if="accountOf(accTarget?.id)"
+            class="btn-danger-ghost"
+            @click="removeAccount"
+          >
+            <el-icon><Delete /></el-icon>注销账号
+          </button>
+          <span v-else></span>
+          <div>
+            <button class="btn-ghost" @click="accDialogVisible = false">取消</button>
+            <button class="btn-primary ml-2" :disabled="accSaving" @click="saveAccount">
+              {{ accSaving ? '保存中...' : '保存' }}
+            </button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
     <!-- 导入预览弹窗 -->
     <el-dialog v-model="importDialogVisible" title="导入人员与组" width="560px">
-      <div class="flex items-center gap-4 mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第一步：下载模板</div>
-          <div class="text-xs text-gray-500">按模板格式填写组和人员信息，同一组序号的组名必须一致</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第一步：下载模板</div>
+          <div class="text-xs" style="color: var(--color-muted)">按模板格式填写组和人员信息，同一组序号的组名必须一致</div>
         </div>
-        <button class="btn-primary" @click="downloadStaffTemplate">
+        <button class="btn-ghost shrink-0" @click="downloadStaffTemplate">
           <el-icon><Download /></el-icon>下载模板
         </button>
       </div>
-      <div class="flex items-center gap-4 mb-4 p-4 bg-gray-50 border border-gray-200 rounded-lg">
+      <div class="flex items-center gap-4 mb-3 p-3 rounded-lg bg-[#f7f8fa]">
         <div class="flex-1">
-          <div class="text-sm font-medium text-gray-800 mb-1">第二步：选择文件</div>
-          <div class="text-xs text-gray-500">追加模式下，与现有组/人员重名将无法导入，请修改后重试或改用覆盖模式</div>
+          <div class="text-[13px] font-medium mb-0.5" style="color: var(--color-text)">第二步：选择文件</div>
+          <div class="text-xs" style="color: var(--color-muted)">追加模式下，与现有组 / 人员重名将无法导入，请修改后重试或改用覆盖模式</div>
         </div>
-        <label class="btn-ghost cursor-pointer">
+        <label class="btn-ghost cursor-pointer shrink-0">
           <el-icon><Upload /></el-icon>选择文件
           <input type="file" accept=".xlsx,.xls" class="hidden" @change="handleImportFile" />
         </label>
       </div>
       <!-- 导入模式选择 -->
-      <div class="mb-4 p-3 border border-gray-200 rounded-md">
-        <div class="text-xs font-medium text-gray-600 mb-2">导入模式</div>
-        <div class="flex gap-3">
+      <div class="mb-3 p-3 rounded-lg" style="border: 1px solid var(--color-border)">
+        <div class="section-label mb-2">导入模式</div>
+        <div class="flex gap-4 flex-wrap">
           <label class="flex items-center gap-1.5 text-xs cursor-pointer">
             <input type="radio" v-model="importMode" value="append" />
-            <span>尾部新增</span>
-            <span class="text-gray-400">— 忽略组序号，追加到现有数据末尾</span>
+            <span style="color: var(--color-text-secondary)">尾部新增</span>
+            <span style="color: var(--color-faint)">— 忽略组序号，追加到现有数据末尾</span>
           </label>
           <label class="flex items-center gap-1.5 text-xs cursor-pointer">
             <input type="radio" v-model="importMode" value="overwrite" />
-            <span>覆盖</span>
-            <span class="text-red-400">— 清空现有数据后导入</span>
+            <span style="color: var(--color-text-secondary)">覆盖</span>
+            <span style="color: var(--color-danger)">— 清空现有数据后导入</span>
           </label>
         </div>
       </div>
       <!-- 校验错误 -->
-      <div v-if="importErrors.length > 0" class="mb-3 p-3 bg-red-50 border border-red-200 rounded-md">
-        <div class="text-sm font-medium text-red-600 mb-1">数据校验失败</div>
-        <div v-for="(err, i) in importErrors" :key="i" class="text-xs text-red-500">{{ err }}</div>
+      <div v-if="importErrors.length > 0" class="notice notice-danger">
+        <div class="w-full">
+          <div class="font-semibold mb-1">数据校验失败</div>
+          <div v-for="(err, i) in importErrors" :key="i">{{ err }}</div>
+        </div>
       </div>
       <!-- 警告 -->
-      <div v-if="importWarnings.length > 0" class="mb-3 p-3 bg-amber-50 border border-amber-200 rounded-md">
-        <div class="text-sm font-medium text-amber-600 mb-1">注意</div>
-        <div v-for="(w, i) in importWarnings" :key="i" class="text-xs text-amber-600">{{ w }}</div>
+      <div v-if="importWarnings.length > 0" class="notice notice-warning">
+        <div class="w-full">
+          <div class="font-semibold mb-1">注意</div>
+          <div v-for="(w, i) in importWarnings" :key="i">{{ w }}</div>
+        </div>
       </div>
       <!-- 预览 -->
       <div v-if="importPreview.length > 0">
-        <div class="text-xs font-medium text-gray-600 mb-2">预览（共 {{ importPreview.reduce((s,g) => s + g.employees.length, 0) }} 人）</div>
-        <div v-for="g in importPreview" :key="g.name" class="mb-2 p-3 bg-gray-50 rounded-md">
-          <div class="flex items-center gap-2 mb-1">
-            <span class="font-medium text-gray-800">{{ g.name }}</span>
-            <span class="text-xs text-gray-400">{{ g.employees.length }} 人</span>
+        <div class="text-xs mb-2" style="color: var(--color-muted)">
+          预览（共 {{ importPreview.reduce((s,g) => s + g.employees.length, 0) }} 人）
+        </div>
+        <div v-for="g in importPreview" :key="g.name" class="mb-2 p-2.5 rounded-md bg-[#f7f8fa]">
+          <div class="flex items-center gap-2 mb-1.5">
+            <span class="font-medium text-[13px]" style="color: var(--color-text)">{{ g.name }}</span>
+            <span class="text-xs" style="color: var(--color-faint)">{{ g.employees.length }} 人</span>
           </div>
-          <div class="flex flex-wrap gap-1.5">
+          <div class="flex flex-wrap gap-1">
             <span
               v-for="emp in g.employees"
               :key="emp.name"
-              class="px-2 py-0.5 rounded text-xs"
-              :class="emp.state === 1 ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-500'"
+              class="day-badge"
+              :class="emp.state === 1 ? 'day-badge-workday' : 'pill-neutral'"
             >
               {{ emp.name }}
             </span>

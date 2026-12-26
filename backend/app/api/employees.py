@@ -1,7 +1,17 @@
 """员工管理接口
 
 注意：batch/sort 路由必须放在 /{emp_id} 之前。
+
+【软删除】删除员工只置 deleted_at，不物理删。原因：历史排班记录里的
+employees 存的是当时的 (id, name)，统计按 id 匹配；物理删除后重建同名人员
+会拿到新 id，旧记录一条都匹配不上，历史统计直接断链。
+因此姓名唯一只在「在册者」之间校验，同名已删除者不占名，
+新建时可选择「接续历史」复用原 id。
+「已删除」只是从列表移出、不再参与排班，不代表离职；历史统计仍保留。
+如需彻底移除，再调 DELETE /{emp_id}/purge（需先删除，前端会二次确认）。
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
@@ -41,10 +51,11 @@ def _add_audit(
     )
 
 
+# 只读：排班管理页展示值班人员、计算组内人数需要员工名单，未登录访客也能查看
+# （只返回姓名/组/状态等展示字段，不含账号、密码等敏感信息；所有写操作仍需管理员）
 @router.get(
     "",
     response_model=list[EmployeeOut],
-    dependencies=[Depends(get_current_admin)],
 )
 def list_employees(
     response: Response,
@@ -55,6 +66,7 @@ def list_employees(
     page_size: int | None = Query(
         None, ge=1, le=500, description="每页条数；需与 page 同时使用"
     ),
+    include_deleted: bool = Query(False, description="是否包含已删除（软删除）人员"),
     db: Session = Depends(get_db),
 ):
     """获取员工列表，支持按组、状态、姓名筛选，并支持可选分页
@@ -64,6 +76,9 @@ def list_employees(
     page/page_size 启用分页，总条数通过响应头 X-Total-Count 返回。
     """
     q = db.query(Employee)
+    # 默认只看在册人员；人员管理页可显式带上已删除者
+    if not include_deleted:
+        q = q.filter(Employee.deleted_at.is_(None))
     if group_id is not None:
         q = q.filter(Employee.group_id == group_id)
     if state is not None:
@@ -90,30 +105,96 @@ def list_employees(
     return result
 
 
+@router.get("/check-name", dependencies=[Depends(get_current_admin)])
+def check_name(
+    name: str = Query(..., min_length=1, max_length=10, description="待新建的姓名"),
+    db: Session = Depends(get_db),
+):
+    """新建前预检姓名：是否与在册人员重名、是否存在同名已删除人员
+
+    前端据此决定要不要问用户「接续历史」——同名的已删除者很可能就是
+    同一个人回来了（删掉 A 又新建 A），接续才能让历史统计接上。
+    """
+    active = (
+        db.query(Employee)
+        .filter(Employee.name == name, Employee.deleted_at.is_(None))
+        .first()
+    )
+    if active:
+        return {"active": True, "deleted": None}
+
+    deleted = (
+        db.query(Employee)
+        .filter(Employee.name == name, Employee.deleted_at.isnot(None))
+        .order_by(Employee.deleted_at.desc())
+        .first()
+    )
+    if not deleted:
+        return {"active": False, "deleted": None}
+
+    return {
+        "active": False,
+        "deleted": {
+            "id": deleted.id,
+            "name": deleted.name,
+            "deleted_at": deleted.deleted_at.isoformat() if deleted.deleted_at else None,
+        },
+    }
+
+
 @router.post("", response_model=EmployeeOut)
 def create_employee(
     body: EmployeeCreate,
     current: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """新增员工"""
-    # 重名校验：同名人员不允许创建
-    if db.query(Employee).filter(Employee.name == body.name).first():
+    """新增员工
+
+    body.restore_id 非空时表示「接续历史」：复用该已删除人员的 id，
+    恢复为在职并按本次提交覆盖姓名/组/状态/序号。
+    """
+    # 重名校验只在在册人员之间：已删除者不占名
+    dup = (
+        db.query(Employee)
+        .filter(Employee.name == body.name, Employee.deleted_at.is_(None))
+        .first()
+    )
+    if dup:
         raise HTTPException(status_code=400, detail="姓名已存在，请修改后重试")
     if body.group_id and not db.get(ShiftGroup, body.group_id):
         raise HTTPException(status_code=400, detail="所选组不存在")
     # 不值班时不能分配组
     if body.state == 0 and body.group_id:
         raise HTTPException(status_code=400, detail="不值班状态无法分配组")
-    e = Employee(**body.model_dump())
-    if e.state == 0:
-        e.group_id = None
-    db.add(e)
+
+    restoring = None
+    if body.restore_id is not None:
+        restoring = db.get(Employee, body.restore_id)
+        if not restoring:
+            raise HTTPException(status_code=404, detail="要接续的人员不存在")
+        if restoring.deleted_at is None:
+            raise HTTPException(status_code=400, detail="该人员仍在职，无需接续")
+
+    if restoring:
+        e = restoring
+        e.name = body.name
+        e.order_id = body.order_id
+        e.state = body.state
+        e.group_id = body.group_id if body.state == 1 else None
+        e.deleted_at = None
+        verb = "接续历史并恢复在职"
+    else:
+        e = Employee(**body.model_dump(exclude={"restore_id"}))
+        if e.state == 0:
+            e.group_id = None
+        db.add(e)
+        verb = "新增员工"
+
     db.commit()
     db.refresh(e)
     # 记录新增日志：只查一次组，避免原实现里对 db.get 的三次重复往返
     group = db.get(ShiftGroup, e.group_id) if e.group_id else None
-    desc = f"新增员工:{e.name}"
+    desc = f"{verb}:{e.name}"
     if group:
         desc += f"，分配至第{group.order_id}组「{group.name}」"
     db.add(EmployeeStateLog(
@@ -171,9 +252,19 @@ def update_employee(
     if not e:
         raise HTTPException(status_code=404, detail="员工不存在")
     data = body.model_dump(exclude_unset=True)
-    # 重名校验：排除自身
+    if e.deleted_at is not None:
+        raise HTTPException(status_code=400, detail="该人员已删除，请先恢复后再编辑")
+    # 重名校验：排除自身，且只看在册人员（已删除者不占名）
     if "name" in data and data["name"] != e.name:
-        if db.query(Employee).filter(Employee.name == data["name"], Employee.id != emp_id).first():
+        if (
+            db.query(Employee)
+            .filter(
+                Employee.name == data["name"],
+                Employee.id != emp_id,
+                Employee.deleted_at.is_(None),
+            )
+            .first()
+        ):
             raise HTTPException(status_code=400, detail="姓名已存在，请修改后重试")
     # 处理 group_id：前端传 null 表示清除分组
     if "group_id" in data:
@@ -244,16 +335,21 @@ def delete_employee(
     current: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """删除员工
+    """删除员工（软删除：从列表移出、不再参与排班）
 
-    注意：删除员工**不会**删除其历史值班记录与统计——
-    排班数据以 JSON 快照形式保存在 schedule 表中（含 id 与姓名），
-    个人查询页仍能查到该员工的历史记录。
-    employee_state_log 同为留档表，其日志也会保留。
+    只置 deleted_at 并清空所属组、停用自助账号，**不物理删除**。
+    注意这里的「删除」不是「离职」——只是这个人不再值班了。
+    历史排班记录里的 employees 存的是当时的 (id, name)，统计按 id 匹配：
+    物理删除后若重建同名人员会拿到新 id，旧记录一条都匹配不上，历史统计断链。
+    因此这里保留 id，并在新建同名人员时提供「接续历史」复用它；
+    确实要彻底移除时，可再调 /{emp_id}/purge（前端会二次确认）。
     """
     e = db.get(Employee, emp_id)
     if not e:
         raise HTTPException(status_code=404, detail="员工不存在")
+    if e.deleted_at is not None:
+        raise HTTPException(status_code=400, detail="该人员已删除")
+
     # 记录删除日志：只查一次组
     group = db.get(ShiftGroup, e.group_id) if e.group_id else None
     desc = f"删除员工:{e.name}"
@@ -266,9 +362,92 @@ def delete_employee(
         new_state=-1,
     ))
     _add_audit(db, current, "delete", target_id=str(e.id), detail=desc)
+
+    e.deleted_at = datetime.now()
+    e.group_id = None
+    e.state = 0
+    # 自助账号一并停用：已删除人员不应还能登录
+    account = (
+        db.query(EmployeeAccount).filter(EmployeeAccount.employee_id == e.id).first()
+    )
+    if account:
+        account.is_active = False
+        account.token_version = (account.token_version or 1) + 1
+
+    db.commit()
+    return {"msg": "已删除", "id": e.id}
+
+
+@router.delete("/{emp_id}/purge")
+def purge_employee(
+    emp_id: int,
+    current: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """彻底删除已删除的人员（不可恢复）
+
+    只允许对已软删除的人员调用（防误删：必须先删除、再彻底删除，前端会二次确认）。
+    彻底删除后人员表不再有这条记录，但历史排班的 schedule_json 里存的是当时的人员
+    快照（id + 姓名），因此「个人查询」仍能按历史记录查到其值班统计，数据不会丢。
+    """
+    e = db.get(Employee, emp_id)
+    if not e:
+        raise HTTPException(status_code=404, detail="员工不存在")
+    if e.deleted_at is None:
+        raise HTTPException(status_code=400, detail="请先删除该人员，再彻底删除")
+
+    desc = f"彻底删除员工:{e.name}"
+    _add_audit(db, current, "delete", target_id=str(e.id), detail=desc)
+    # 自助账号连同凭据一并删掉，避免残留可登录入口
+    db.query(EmployeeAccount).filter(EmployeeAccount.employee_id == e.id).delete()
     db.delete(e)
     db.commit()
-    return {"msg": "已删除"}
+    return {"msg": "已彻底删除", "id": emp_id}
+
+
+@router.post("/{emp_id}/restore", response_model=EmployeeOut)
+def restore_employee(
+    emp_id: int,
+    current: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """把已删除人员恢复（保留原 id，历史统计自然接续）"""
+    e = db.get(Employee, emp_id)
+    if not e:
+        raise HTTPException(status_code=404, detail="员工不存在")
+    if e.deleted_at is None:
+        raise HTTPException(status_code=400, detail="该人员未被删除")
+
+    # 恢复时姓名可能已被别人占用
+    dup = (
+        db.query(Employee)
+        .filter(
+            Employee.name == e.name,
+            Employee.id != emp_id,
+            Employee.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if dup:
+        raise HTTPException(
+            status_code=400,
+            detail=f"姓名「{e.name}」已被在册人员占用，请先为其中一人改名",
+        )
+
+    e.deleted_at = None
+    e.state = 1
+    e.order_id = 1
+    desc = f"恢复员工:{e.name}"
+    db.add(EmployeeStateLog(
+        employee_id=e.id,
+        employee_name=desc,
+        old_state=0,
+        new_state=1,
+    ))
+    _add_audit(db, current, "update", target_id=str(e.id), detail=desc)
+    db.commit()
+    db.refresh(e)
+    return EmployeeOut.model_validate(e)
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,9 @@ class EmployeeBase(BaseModel):
 
 
 class EmployeeCreate(EmployeeBase):
-    pass
+    # 接续历史：传入同名已删除人员的 id，则复用该 id（恢复并更新），
+    # 而不是新建一条——这样历史排班统计能接上。
+    restore_id: int | None = None
 
 
 class EmployeeUpdate(BaseModel):
@@ -36,6 +38,7 @@ class EmployeeOut(BaseModel):
     state: int
     group_id: int | None = None
     group_name: str | None = None
+    deleted_at: datetime | None = None
     created_at: datetime | None = None
 
 

@@ -45,10 +45,10 @@ def _default_day_type(d: date) -> str:
     return DAY_TYPE_WORKDAY
 
 
+# 只读：排班管理页日历需要日期性质/节假日名称，未登录访客也能查看
 @router.get(
     "",
     response_model=list[DayInfoOut],
-    dependencies=[Depends(get_current_admin)],
 )
 def list_days(
     start: date | None = Query(None, description="起始日期 YYYY-MM-DD"),

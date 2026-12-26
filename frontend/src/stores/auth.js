@@ -37,8 +37,15 @@ export const useAuthStore = defineStore('auth', () => {
   // 员工账号绑定的员工 id，用于拉取自己的值班数据；管理员为 null
   const employeeId = computed(() => user.value?.employee_id ?? null)
 
+  // 是否具备编辑权限（管理员且已登录）。页面判断写入口/可编辑状态统一用这个，
+  // 不要各自写 isLoggedIn（员工登录只读，会误开编辑）或 isAdmin（未登录时 role 默认 'admin'）。
+  const canEdit = computed(() => isLoggedIn.value && isAdmin.value)
+
   // 登录弹窗的可见状态（供 MainLayout 绑定和 http 拦截器触发）
   const loginDialogVisible = ref(false)
+
+  // 未登录时想访问的受保护页面：登录成功后回跳到这里（否则回排班管理）
+  const afterLoginPath = ref('')
 
   async function login(username, password) {
     await authApi.login(username, password)
@@ -62,7 +69,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   return {
-    user, isLoggedIn, role, isAdmin, isEmployee, employeeId,
-    loginDialogVisible, login, logout, changePassword,
+    user, isLoggedIn, role, isAdmin, isEmployee, employeeId, canEdit,
+    loginDialogVisible, afterLoginPath, login, logout, changePassword,
   }
 })

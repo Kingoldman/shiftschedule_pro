@@ -9,6 +9,7 @@ export const scheduleApi = {
   unlock: (year, month) => http.post(`/schedule/${year}/${month}/unlock`),
   delete: (year, month) => http.delete(`/schedule/${year}/${month}`),
   autoPreview: (year, month) => http.get(`/schedule/auto-preview/${year}/${month}`),
+  monthBounds: () => http.get('/schedule/month-bounds'),
 }
 
 // 统计 API

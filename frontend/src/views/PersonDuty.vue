@@ -14,7 +14,7 @@ import { statsApi } from "@/api/schedule";
 import { useAuthStore } from "@/stores/auth";
 
 const authStore = useAuthStore();
-const canEdit = computed(() => authStore.isLoggedIn);
+const canEdit = computed(() => authStore.canEdit);
 
 const loading = ref(false);
 const selectedId = ref(null);
@@ -55,6 +55,19 @@ const periodLabel = computed(() => {
 });
 
 const employees = computed(() => allPersons.value);
+
+// 人员下拉只显示姓名：统计口径是「这个人」的全部记录（含历史各组）。
+// 同名多 id（早期物理删除后重建的同名账号）已在后端按姓名整合成一条主记录
+// （merged_count），因此这里不会再出现同一个名字重复两条的情况。
+// 状态用颜色 + 文案区分：已删除 / 在值班 / 未分组 / 不值班。
+function personState(emp) {
+  if (!emp) return { label: "", cls: "pill-neutral" };
+  if (emp.deleted) return { label: "已删除", cls: "pill-danger" };
+  if (emp.state === 1 && emp.group_name)
+    return { label: "在值班", cls: "pill-success" };
+  if (emp.state === 1) return { label: "未分组", cls: "pill-warning" };
+  return { label: "不值班", cls: "pill-neutral" };
+}
 
 // ===== 频率统计（与 Stats.vue 完全一致的逻辑和配色）=====
 const freqTypes = ref(["workday", "weekend", "holiday"]);
@@ -160,15 +173,15 @@ const sortedMonthlyTrend = computed(() => {
   return list;
 });
 const sortColors = {
-  workday: "#10b981",
-  weekend: "#409eff",
-  holiday: "#ef4444",
-  total: "#f59e0b",
-  freq: "#8b5cf6",
+  workday: "#217b57",
+  weekend: "#335c96",
+  holiday: "#b6333a",
+  total: "#ad6c1a",
+  freq: "#3f4bd0",
 };
 function sortIconHtml(key) {
-  if (sortKey.value !== key) return '<span style="color:#c0c4cc">⇅</span>';
-  const color = sortColors[key] || "#409eff";
+  if (sortKey.value !== key) return '<span style="color:#cfd4dd">⇅</span>';
+  const color = sortColors[key] || "#3f4bd0";
   return sortOrder.value === "asc"
     ? `<span style="color:${color};font-weight:bold">↑</span>`
     : `<span style="color:${color};font-weight:bold">↓</span>`;
@@ -291,7 +304,7 @@ function renderTrendChart() {
         symbol: "circle",
         symbolSize: 6,
         data: trend.map((m) => m.workday),
-        itemStyle: { color: "#10b981" },
+        itemStyle: { color: "#217b57" },
       },
       {
         name: "周末",
@@ -300,7 +313,7 @@ function renderTrendChart() {
         symbol: "circle",
         symbolSize: 6,
         data: trend.map((m) => m.weekend),
-        itemStyle: { color: "#409eff" },
+        itemStyle: { color: "#335c96" },
       },
       {
         name: "节假日",
@@ -309,7 +322,7 @@ function renderTrendChart() {
         symbol: "circle",
         symbolSize: 6,
         data: trend.map((m) => m.holiday),
-        itemStyle: { color: "#ef4444" },
+        itemStyle: { color: "#b6333a" },
       },
       {
         name: "合计",
@@ -318,7 +331,7 @@ function renderTrendChart() {
         symbol: "circle",
         symbolSize: 7,
         data: trend.map((m) => m.total),
-        itemStyle: { color: "#f59e0b" },
+        itemStyle: { color: "#ad6c1a" },
         lineStyle: { width: 3, type: "dashed" },
       },
     ],
@@ -350,7 +363,7 @@ function renderPieChart() {
         avoidLabelOverlap: true,
         label: { show: true, formatter: "{b}: {c}天", fontSize: 12 },
         data,
-        color: ["#10b981", "#409eff", "#ef4444"],
+        color: ["#217b57", "#335c96", "#b6333a"],
       },
     ],
   });
@@ -405,7 +418,7 @@ async function exportPDF() {
   // 遮罩层：在 try 外声明，以便 finally 中一定能移除（避免异常时遮罩永久锁死 UI）
   const overlay = document.createElement("div");
   overlay.style.cssText =
-    "position:fixed;inset:0;background:rgba(255,255,255,0.97);z-index:99998;display:flex;align-items:center;justify-content:center;font-size:15px;color:#666;";
+    "position:fixed;inset:0;background:rgba(255,255,255,0.97);z-index:99998;display:flex;align-items:center;justify-content:center;font-size:15px;color:#6f7785;";
   overlay.textContent = "正在生成 PDF 报告，请稍候...";
   document.body.appendChild(overlay);
 
@@ -487,14 +500,14 @@ async function exportPDF() {
         const hf = calcFreqAndFormula(m, "holiday"),
           tf = calcFreqAndFormula(m, "total");
         return `<tr>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center">${esc(m.month)}</td><td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center">${m.workday || 0}</td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center;color:#059669;font-weight:bold">${wf.freq}<br/><span style="font-size:10px;color:#9ca3af;font-weight:normal">${wf.formula}</span></td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center">${m.weekend || 0}</td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center;color:#409eff;font-weight:bold">${wef.freq}<br/><span style="font-size:10px;color:#9ca3af;font-weight:normal">${wef.formula}</span></td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center">${m.holiday || 0}</td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center;color:#dc2626;font-weight:bold">${hf.freq}<br/><span style="font-size:10px;color:#9ca3af;font-weight:normal">${hf.formula}</span></td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center;font-weight:bold">${m.total}</td>
-        <td style="padding:4px 3px;border:1px solid #e5e7eb;text-align:center;color:#d97706;font-weight:bold">${tf.freq}<br/><span style="font-size:10px;color:#9ca3af;font-weight:normal">${tf.formula}</span></td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center">${esc(m.month)}</td><td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center">${m.workday || 0}</td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center;color:#217b57;font-weight:bold">${wf.freq}<br/><span style="font-size:10px;color:#a2a9b6;font-weight:normal">${wf.formula}</span></td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center">${m.weekend || 0}</td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center;color:#335c96;font-weight:bold">${wef.freq}<br/><span style="font-size:10px;color:#a2a9b6;font-weight:normal">${wef.formula}</span></td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center">${m.holiday || 0}</td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center;color:#b6333a;font-weight:bold">${hf.freq}<br/><span style="font-size:10px;color:#a2a9b6;font-weight:normal">${hf.formula}</span></td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center;font-weight:bold">${m.total}</td>
+        <td style="padding:4px 3px;border:1px solid #e3e6ec;text-align:center;color:#ad6c1a;font-weight:bold">${tf.freq}<br/><span style="font-size:10px;color:#a2a9b6;font-weight:normal">${tf.formula}</span></td>
       </tr>`;
       })
       .join("");
@@ -503,48 +516,50 @@ async function exportPDF() {
       a.date.localeCompare(b.date),
     );
     const renderDutyRow = (d) => `<tr>
-      <td style="padding:3px 6px;border:1px solid #e5e7eb;text-align:center">${esc(d.date)}</td>
-      <td style="padding:3px 6px;border:1px solid #e5e7eb;text-align:center">${esc(dayTypeMap[d.day_type] || d.day_type)}</td>
-      <td style="padding:3px 6px;border:1px solid #e5e7eb">${esc(d.group_name || "-")}</td>
-      <td style="padding:3px 6px;border:1px solid #e5e7eb">${d.coworkers?.length ? esc(d.coworkers.join("、")) : "单独值班"}</td>
+      <td style="padding:3px 6px;border:1px solid #e3e6ec;text-align:center">${esc(d.date)}</td>
+      <td style="padding:3px 6px;border:1px solid #e3e6ec;text-align:center">${esc(d.slot_label || "全天")}</td>
+      <td style="padding:3px 6px;border:1px solid #e3e6ec;text-align:center">${d.day_type === "holiday" && d.holiday_name ? esc(d.holiday_name) : esc(dayTypeMap[d.day_type] || d.day_type)}</td>
+      <td style="padding:3px 6px;border:1px solid #e3e6ec">${esc(d.group_name || "-")}</td>
+      <td style="padding:3px 6px;border:1px solid #e3e6ec">${d.coworkers?.length ? esc(d.coworkers.join("、")) : "单独值班"}</td>
     </tr>`;
-    const dutyHeaderHtml = `<thead><tr style="background:#f9fafb">
-      <th style="padding:4px 6px;border:1px solid #e5e7eb;text-align:center">日期</th>
-      <th style="padding:4px 6px;border:1px solid #e5e7eb;text-align:center">性质</th>
-      <th style="padding:4px 6px;border:1px solid #e5e7eb;text-align:center">值班组</th>
-      <th style="padding:4px 6px;border:1px solid #e5e7eb;text-align:center">同班人员</th>
+    const dutyHeaderHtml = `<thead><tr style="background:#f7f8fa">
+      <th style="padding:4px 6px;border:1px solid #e3e6ec;text-align:center">日期</th>
+      <th style="padding:4px 6px;border:1px solid #e3e6ec;text-align:center">时段</th>
+      <th style="padding:4px 6px;border:1px solid #e3e6ec;text-align:center">性质</th>
+      <th style="padding:4px 6px;border:1px solid #e3e6ec;text-align:center">值班组</th>
+      <th style="padding:4px 6px;border:1px solid #e3e6ec;text-align:center">同班人员</th>
     </tr></thead>`;
 
     const wrapperStyle =
-      'font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1f2937;padding:16px 20px 36px 20px;width:750px';
+      'font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1b2028;padding:16px 20px 36px 20px;width:750px';
 
     // 各 section 独立 HTML
     const sections = [
       // 1. 报告头 + 基本信息
       `<div style="${wrapperStyle}">
-        <div style="text-align:center;border-bottom:2px solid #409eff;padding-bottom:10px;margin-bottom:12px">
-          <div style="font-size:11px;color:#6b7280;letter-spacing:2px">SHIFT SCHEDULE SYSTEM</div>
-          <div style="font-size:20px;font-weight:bold;color:#337ecc;margin:3px 0">个人值班数据报告</div>
-          <div style="font-size:11px;color:#6b7280">生成时间：${now}</div>
+        <div style="text-align:center;border-bottom:2px solid #3f4bd0;padding-bottom:10px;margin-bottom:12px">
+          <div style="font-size:11px;color:#6f7785;letter-spacing:2px">SHIFT SCHEDULE SYSTEM</div>
+          <div style="font-size:20px;font-weight:bold;color:#333ca8;margin:3px 0">个人值班数据报告</div>
+          <div style="font-size:11px;color:#6f7785">生成时间：${now}</div>
         </div>
         <table style="width:100%;font-size:13px;margin-bottom:0;border-collapse:collapse">
-          <tr><td style="background:#f3f4f6;padding:5px 10px;width:90px;font-weight:bold">姓名</td><td style="padding:5px 10px">${esc(emp.name || "-")}</td><td style="background:#f3f4f6;padding:5px 10px;width:90px;font-weight:bold">状态</td><td style="padding:5px 10px">${esc(stateText(emp.state))}</td></tr>
-          <tr><td style="background:#f3f4f6;padding:5px 10px;font-weight:bold">所属组</td><td style="padding:5px 10px">${esc(emp.group_name || "未分组")}</td><td style="background:#f3f4f6;padding:5px 10px;font-weight:bold">统计区间</td><td style="padding:5px 10px">${esc(periodLabel.value)}</td></tr>
+          <tr><td style="background:#eff1f5;padding:5px 10px;width:90px;font-weight:bold">姓名</td><td style="padding:5px 10px">${esc(emp.name || "-")}</td><td style="background:#eff1f5;padding:5px 10px;width:90px;font-weight:bold">状态</td><td style="padding:5px 10px">${esc(stateText(emp.state))}</td></tr>
+          <tr><td style="background:#eff1f5;padding:5px 10px;font-weight:bold">所属组</td><td style="padding:5px 10px">${esc(emp.group_name || "未分组")}</td><td style="background:#eff1f5;padding:5px 10px;font-weight:bold">统计区间</td><td style="padding:5px 10px">${esc(periodLabel.value)}</td></tr>
         </table>
       </div>`,
       // 2. 概览统计卡片
       `<div style="${wrapperStyle}">
-        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #409eff;padding-left:8px">概览统计</div>
+        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #3f4bd0;padding-left:8px">概览统计</div>
         <table style="width:100%;font-size:12px;border-collapse:collapse">
           <tr>
-            <td style="background:#ecf5ff;padding:8px;text-align:center;border:1px solid #d9ecff"><div style="font-size:10px;color:#6b7280">累计值班</div><div style="font-size:20px;font-weight:bold;color:#337ecc">${ov.total_duty_days}<span style="font-size:11px">天</span></div></td>
-            <td style="background:#ecf5ff;padding:8px;text-align:center;border:1px solid #d9ecff"><div style="font-size:10px;color:#6b7280">统计天数</div><div style="font-size:20px;font-weight:bold;color:#337ecc">${ov.eligible_total}<span style="font-size:11px">天</span></div></td>
-            <td style="background:#ecfdf5;padding:8px;text-align:center;border:1px solid #d1fae5"><div style="font-size:10px;color:#6b7280">工作日(含调休补班)频率</div><div style="font-size:15px;font-weight:bold;color:#059669">${ov.freq_workday ? "每" + ov.freq_workday + "天" : "-"}</div><div style="font-size:9px;color:#9ca3af">${ovFreqFormula("workday")}</div></td>
+            <td style="background:#eef1fe;padding:8px;text-align:center;border:1px solid #c2cbfb"><div style="font-size:10px;color:#6f7785">累计值班</div><div style="font-size:20px;font-weight:bold;color:#333ca8">${ov.total_duty_days}<span style="font-size:11px">天</span></div></td>
+            <td style="background:#eef1fe;padding:8px;text-align:center;border:1px solid #c2cbfb"><div style="font-size:10px;color:#6f7785">统计天数</div><div style="font-size:20px;font-weight:bold;color:#333ca8">${ov.eligible_total}<span style="font-size:11px">天</span></div></td>
+            <td style="background:#eefaf4;padding:8px;text-align:center;border:1px solid #b0e4cb"><div style="font-size:10px;color:#6f7785">工作日(含调休补班)频率</div><div style="font-size:15px;font-weight:bold;color:#217b57">${ov.freq_workday ? "每" + ov.freq_workday + "天" : "-"}</div><div style="font-size:9px;color:#a2a9b6">${ovFreqFormula("workday")}</div></td>
           </tr>
           <tr>
-            <td style="background:#ecf5ff;padding:8px;text-align:center;border:1px solid #d9ecff"><div style="font-size:10px;color:#6b7280">周末频率</div><div style="font-size:15px;font-weight:bold;color:#409eff">${ov.freq_weekend ? "每" + ov.freq_weekend + "天" : "-"}</div><div style="font-size:9px;color:#9ca3af">${ovFreqFormula("weekend")}</div></td>
-            <td style="background:#fef2f2;padding:8px;text-align:center;border:1px solid #fecaca"><div style="font-size:10px;color:#6b7280">节假日频率</div><div style="font-size:15px;font-weight:bold;color:#dc2626">${ov.freq_holiday ? "每" + ov.freq_holiday + "天" : "-"}</div><div style="font-size:9px;color:#9ca3af">${ovFreqFormula("holiday")}</div></td>
-            <td style="background:#fffbeb;padding:8px;text-align:center;border:1px solid #fde68a"><div style="font-size:10px;color:#6b7280">综合频率</div><div style="font-size:15px;font-weight:bold;color:#d97706">${ov.frequency ? "每" + ov.frequency + "天" : "-"}</div><div style="font-size:9px;color:#9ca3af">${ovFreqFormula("total")}</div></td>
+            <td style="background:#eef1fe;padding:8px;text-align:center;border:1px solid #c2cbfb"><div style="font-size:10px;color:#6f7785">周末频率</div><div style="font-size:15px;font-weight:bold;color:#335c96">${ov.freq_weekend ? "每" + ov.freq_weekend + "天" : "-"}</div><div style="font-size:9px;color:#a2a9b6">${ovFreqFormula("weekend")}</div></td>
+            <td style="background:#fdf2f2;padding:8px;text-align:center;border:1px solid #f6cbcb"><div style="font-size:10px;color:#6f7785">节假日频率</div><div style="font-size:15px;font-weight:bold;color:#b6333a">${ov.freq_holiday ? "每" + ov.freq_holiday + "天" : "-"}</div><div style="font-size:9px;color:#a2a9b6">${ovFreqFormula("holiday")}</div></td>
+            <td style="background:#fdf8ee;padding:8px;text-align:center;border:1px solid #f2d89e"><div style="font-size:10px;color:#6f7785">综合频率</div><div style="font-size:15px;font-weight:bold;color:#ad6c1a">${ov.frequency ? "每" + ov.frequency + "天" : "-"}</div><div style="font-size:9px;color:#a2a9b6">${ovFreqFormula("total")}</div></td>
           </tr>
         </table>
       </div>`,
@@ -553,26 +568,26 @@ async function exportPDF() {
     // 3. 趋势图（如果有）
     if (trendImg) {
       sections.push(`<div style="${wrapperStyle}">
-        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #10b981;padding-left:8px">月度值班趋势</div>
-        <div style="text-align:center"><img src="${trendImg}" style="max-width:100%;border:1px solid #e5e7eb;border-radius:4px"/></div>
+        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #217b57;padding-left:8px">月度值班趋势</div>
+        <div style="text-align:center"><img src="${trendImg}" style="max-width:100%;border:1px solid #e3e6ec;border-radius:4px"/></div>
       </div>`);
     }
     // 4. 饼图（如果有）
     if (pieImg) {
       sections.push(`<div style="${wrapperStyle}">
-        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #f59e0b;padding-left:8px">日期性质分布</div>
-        <div style="text-align:center"><img src="${pieImg}" style="max-width:100%;border:1px solid #e5e7eb;border-radius:4px"/></div>
+        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #ad6c1a;padding-left:8px">日期性质分布</div>
+        <div style="text-align:center"><img src="${pieImg}" style="max-width:100%;border:1px solid #e3e6ec;border-radius:4px"/></div>
       </div>`);
     }
     // 5. 月度明细表
     sections.push(`<div style="${wrapperStyle}">
-      <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #8b5cf6;padding-left:8px">月度频率明细</div>
+      <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #3f4bd0;padding-left:8px">月度频率明细</div>
       <table style="width:100%;font-size:11px;border-collapse:collapse">
-        <thead><tr style="background:#f9fafb">
-          <th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">月份</th><th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">工作日(含调休补班)</th><th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">工作日(含调休补班)频率</th>
-          <th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">周末</th><th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">周末频率</th>
-          <th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">节假日</th><th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">节假日频率</th>
-          <th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">合计</th><th style="padding:5px 3px;border:1px solid #e5e7eb;text-align:center">合计频率</th>
+        <thead><tr style="background:#f7f8fa">
+          <th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">月份</th><th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">工作日(含调休补班)</th><th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">工作日(含调休补班)频率</th>
+          <th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">周末</th><th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">周末频率</th>
+          <th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">节假日</th><th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">节假日频率</th>
+          <th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">合计</th><th style="padding:5px 3px;border:1px solid #e3e6ec;text-align:center">合计频率</th>
         </tr></thead>
         <tbody>${trendRows}</tbody>
       </table>
@@ -589,7 +604,7 @@ async function exportPDF() {
       const pageLabel =
         dutyTotalPages > 1 ? `（第${ci + 1}/${dutyTotalPages}页）` : "";
       sections.push(`<div style="${wrapperStyle}">
-        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #ef4444;padding-left:8px">所有值班记录（共${allDuties.length}条）${pageLabel}</div>
+        <div style="font-size:14px;font-weight:bold;margin-bottom:8px;border-left:3px solid #b6333a;padding-left:8px">所有值班记录（共${allDuties.length}条）${pageLabel}</div>
         <table style="width:100%;font-size:11px;border-collapse:collapse">
           ${dutyHeaderHtml}
           <tbody>${chunkRows}</tbody>
@@ -810,21 +825,12 @@ function weekdayLabel(dateStr) {
 </script>
 
 <template>
-  <div class="p-6 max-w-7xl mx-auto">
+  <div class="page">
     <!-- 头部 -->
-    <div class="flex items-start justify-between mb-4">
+    <div class="page-head">
       <div>
-        <div
-          class="text-xs text-blue-600 font-mono tracking-[0.3em] uppercase mb-1"
-        >
-          / Personal Query
-        </div>
-        <h1 class="font-display text-3xl font-semibold text-gray-800">
-          个人查询
-        </h1>
-        <p class="text-sm text-gray-500 mt-1">
-          查询单个人员的值班历史、趋势与统计分析
-        </p>
+        <h1 class="page-title">个人查询</h1>
+        <p class="page-desc">查询单个人员的值班历史、趋势与统计分析</p>
       </div>
       <button
         v-if="
@@ -833,7 +839,7 @@ function weekdayLabel(dateStr) {
           employeeData.overview &&
           employeeData.overview.total_duty_days > 0
         "
-        class="btn-ghost flex items-center gap-1.5"
+        class="btn-ghost"
         :disabled="exporting"
         @click="exportPDF"
       >
@@ -843,134 +849,104 @@ function weekdayLabel(dateStr) {
       </button>
     </div>
 
-    <!-- 人员搜索 + 统计模式选择 -->
-    <div class="card p-4 mb-4">
-      <div class="flex items-center gap-4 flex-wrap">
-        <!-- 人员选择（支持大量人员，包括已删除的） -->
-        <el-select
-          v-model="selectedId"
-          filterable
-          clearable
-          placeholder="搜索选择人员"
-          style="width: 240px"
-          @change="onEmployeeChange"
-          @clear="
-            selectedId = null;
-            employeeData = null;
-          "
+    <!-- 人员搜索 + 统计模式 + 周期导航 -->
+    <div class="toolbar">
+      <el-select
+        v-model="selectedId"
+        filterable
+        clearable
+        placeholder="搜索选择人员"
+        size="small"
+        style="width: 220px"
+        :fit-input-width="false"
+        popper-class="person-select-popper"
+        @change="onEmployeeChange"
+        @clear="
+          selectedId = null;
+          employeeData = null;
+        "
+      >
+        <el-option
+          v-for="emp in employees"
+          :key="emp.id"
+          :label="emp.name"
+          :value="emp.id"
         >
-          <el-option
-            v-for="emp in employees"
-            :key="emp.id"
-            :label="emp.deleted ? `${emp.name}（已删除）` : emp.name"
-            :value="emp.id"
-          >
-            <div class="flex items-center gap-2">
-              <span
-                class="w-1.5 h-1.5 rounded-full"
-                :class="
-                  emp.deleted
-                    ? 'bg-red-400'
-                    : emp.state === 1
-                      ? 'bg-green-400'
-                      : 'bg-gray-400'
-                "
-              ></span>
-              <span :class="emp.deleted ? 'text-red-500' : ''">{{
-                emp.name
-              }}</span>
-              <span v-if="emp.deleted" class="text-xs text-red-400"
-                >已删除</span
-              >
-              <span v-else-if="emp.state === 0" class="text-xs text-gray-400"
-                >不值班</span
-              >
-              <span class="text-xs text-gray-400">{{
-                emp.group_name || "未分组"
-              }}</span>
-            </div>
-          </el-option>
-        </el-select>
-
-        <!-- 模式选择 -->
-        <div class="flex gap-1">
-          <button
-            v-for="opt in modeOptions"
-            :key="opt.value"
-            class="px-4 py-1.5 rounded-md text-sm font-medium transition-colors"
-            :class="
-              statMode === opt.value
-                ? 'bg-blue-500 text-white'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-            "
-            @click="statMode = opt.value"
-          >
-            {{ opt.label }}
-          </button>
-        </div>
-
-        <!-- 月份导航 -->
-        <template v-if="statMode === 'monthly'">
-          <div class="h-6 w-px bg-gray-200"></div>
-          <div class="flex items-center gap-2">
-            <button class="btn-ghost px-2 py-1" @click="prevMonth">
-              <el-icon><ArrowLeft /></el-icon>
-            </button>
+          <div class="flex items-center gap-1.5 w-full">
             <span
-              class="font-display text-lg font-semibold num min-w-[120px] text-center"
-            >
-              {{ currentMonth.format("YYYY 年 M 月") }}
-            </span>
-            <button class="btn-ghost px-2 py-1" @click="nextMonth">
-              <el-icon><ArrowRight /></el-icon>
-            </button>
-            <button class="btn-ghost px-2 py-1 text-xs" @click="goThisMonth">
-              本月
-            </button>
-            <el-date-picker
-              v-model="monthPickerValue"
-              type="month"
-              format="YYYY 年 M 月"
-              placeholder="跳转"
-              :clearable="false"
-              size="small"
-              style="width: 130px"
-            />
-          </div>
-        </template>
-
-        <!-- 年份导航 -->
-        <template v-if="statMode === 'yearly'">
-          <div class="h-6 w-px bg-gray-200"></div>
-          <div class="flex items-center gap-2">
-            <button class="btn-ghost px-2 py-1" @click="prevYear">
-              <el-icon><ArrowLeft /></el-icon>
-            </button>
+              class="text-[13px]"
+              :class="emp.deleted ? 'text-[#8a909b]' : 'text-[#3f4652]'"
+            >{{ emp.name }}</span>
             <span
-              class="font-display text-lg font-semibold num min-w-[80px] text-center"
-              >{{ currentYear }} 年</span
-            >
-            <button class="btn-ghost px-2 py-1" @click="nextYear">
-              <el-icon><ArrowRight /></el-icon>
-            </button>
-            <button class="btn-ghost px-2 py-1 text-xs" @click="goThisYear">
-              本年
-            </button>
-            <el-date-picker
-              v-model="yearPickerValue"
-              type="year"
-              format="YYYY 年"
-              placeholder="跳转"
-              :clearable="false"
-              size="small"
-              style="width: 110px"
-            />
+              v-if="!emp.deleted && emp.group_name"
+              class="text-[11px] truncate max-w-[96px]"
+              style="color: var(--color-faint)"
+            >{{ emp.group_name }}</span>
+            <span
+              class="ml-auto pill"
+              :class="personState(emp).cls"
+            >{{ personState(emp).label }}</span>
+            <span
+              v-if="emp.merged_count > 0"
+              class="pill pill-info"
+              :title="`已按姓名整合 ${emp.merged_count} 条同名旧记录（历史账号），统计合并展示`"
+            >含{{ emp.merged_count }}条旧记录</span>
           </div>
-        </template>
+        </el-option>
+      </el-select>
 
-        <div class="ml-auto text-sm text-gray-500">
-          当前：<span class="font-medium text-gray-700">{{ periodLabel }}</span>
-        </div>
+      <div class="seg">
+        <button
+          v-for="opt in modeOptions"
+          :key="opt.value"
+          class="seg-item"
+          :class="statMode === opt.value ? 'seg-item-active' : ''"
+          @click="statMode = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+
+      <!-- 月份导航 -->
+      <template v-if="statMode === 'monthly'">
+        <div class="divider-v"></div>
+        <button class="btn-ghost px-2" @click="prevMonth"><el-icon><ArrowLeft /></el-icon></button>
+        <span class="num text-[13px] font-semibold min-w-[96px] text-center" style="color: var(--color-text)">
+          {{ currentMonth.format("YYYY 年 M 月") }}
+        </span>
+        <button class="btn-ghost px-2" @click="nextMonth"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost" @click="goThisMonth">本月</button>
+        <el-date-picker
+          v-model="monthPickerValue"
+          type="month"
+          format="YYYY 年 M 月"
+          placeholder="跳转"
+          :clearable="false"
+          size="small"
+          style="width: 128px"
+        />
+      </template>
+
+      <!-- 年份导航 -->
+      <template v-if="statMode === 'yearly'">
+        <div class="divider-v"></div>
+        <button class="btn-ghost px-2" @click="prevYear"><el-icon><ArrowLeft /></el-icon></button>
+        <span class="num text-[13px] font-semibold min-w-[72px] text-center" style="color: var(--color-text)">{{ currentYear }} 年</span>
+        <button class="btn-ghost px-2" @click="nextYear"><el-icon><ArrowRight /></el-icon></button>
+        <button class="btn-ghost" @click="goThisYear">本年</button>
+        <el-date-picker
+          v-model="yearPickerValue"
+          type="year"
+          format="YYYY 年"
+          placeholder="跳转"
+          :clearable="false"
+          size="small"
+          style="width: 108px"
+        />
+      </template>
+
+      <div class="ml-auto text-xs" style="color: var(--color-muted)">
+        当前区间 <span class="font-medium" style="color: var(--color-text-secondary)">{{ periodLabel }}</span>
       </div>
     </div>
 
@@ -978,286 +954,169 @@ function weekdayLabel(dateStr) {
     <div v-loading="loading">
       <template v-if="employeeData && employeeData.overview">
         <!-- Sticky 员工信息条 -->
-        <div class="card p-4 mb-4 sticky top-0 z-10 shadow-md">
-          <div class="flex items-center justify-between flex-wrap gap-3">
-            <div class="flex items-center gap-3">
-              <div>
-                <div class="flex items-center gap-2">
-                  <span
-                    class="font-display text-xl font-semibold text-gray-800"
-                    >{{ employeeData.employee?.name }}</span
-                  >
-                  <span
-                    v-if="employeeData.employee?.state === 1"
-                    class="day-badge day-badge-workday"
-                    >值班中</span
-                  >
-                  <span
-                    v-else-if="employeeData.employee?.state === 0"
-                    class="day-badge bg-gray-100 text-gray-500"
-                    >不值班</span
-                  >
-                  <span v-else class="day-badge bg-gray-100 text-gray-400"
-                    >已删除</span
-                  >
-                </div>
-                <div class="text-xs text-gray-500 mt-1">
-                  所属组：<span class="font-medium text-gray-700">{{
-                    employeeData.employee?.group_name || "未分组"
-                  }}</span>
-                  <span class="mx-2 text-gray-300">|</span>
-                  共
-                  <span class="num font-semibold text-gray-700">{{
-                    employeeData.duty_days?.length || 0
-                  }}</span>
-                  天值班
-                </div>
-              </div>
-            </div>
-            <div class="text-sm text-gray-500">
-              <span class="font-medium text-gray-700">{{ periodLabel }}</span>
-            </div>
+        <div class="card px-3.5 py-2.5 mb-3 sticky top-0 z-10 flex items-center justify-between flex-wrap gap-3" style="box-shadow: 0 4px 12px -8px rgba(16,20,26,0.18)">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-[15px] font-semibold" style="color: var(--color-text)">{{ employeeData.employee?.name }}</span>
+            <span class="pill" :class="personState(employeeData.employee).cls">{{ personState(employeeData.employee).label }}</span>
+            <span
+              v-if="employeeData.employee?.merged_count > 0"
+              class="pill pill-info"
+              :title="`已按姓名整合 ${employeeData.employee.merged_count} 条同名旧记录（编号 ${(employeeData.employee.merged_ids || []).join('、')}），历史统计已合并`"
+            >已整合 {{ employeeData.employee.merged_count }} 条同名旧记录</span>
+            <span class="text-xs" style="color: var(--color-muted)">
+              当前组 <span class="font-medium" style="color: var(--color-text-secondary)">{{ employeeData.employee?.group_name || "未分组" }}</span>
+            </span>
+            <span class="text-xs" style="color: var(--color-muted)">
+              共 <span class="num font-semibold" style="color: var(--color-text-secondary)">{{ employeeData.duty_days?.length || 0 }}</span> 天值班
+            </span>
+          </div>
+          <div class="text-xs" style="color: var(--color-muted)">
+            {{ periodLabel }}
+          </div>
+          <!-- 历史组轨迹：换过组的人能看到自己待过哪些组、各从何时到何时；
+               统计口径是「这个人」的全部值班，不因换组而分段 -->
+          <div
+            v-if="employeeData.group_history?.length"
+            class="w-full flex items-center gap-1.5 flex-wrap pt-1.5"
+            style="border-top: 1px dashed var(--color-border)"
+          >
+            <span class="text-xs" style="color: var(--color-muted)">组轨迹</span>
+            <span
+              v-for="gh in employeeData.group_history"
+              :key="gh.group_name"
+              class="pill pill-neutral whitespace-nowrap"
+            >
+              {{ gh.group_name }}
+              <span class="num opacity-60">{{ gh.first_date }} ~ {{ gh.last_date }}</span>
+            </span>
           </div>
         </div>
 
         <template v-if="employeeData.overview.total_duty_days > 0">
-          <!-- 概览数字卡片 -->
-          <div
-            class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4"
-          >
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">累计值班</div>
-              <div
-                class="font-display text-2xl font-semibold num text-gray-800"
-              >
-                {{ employeeData.overview.total_duty_days }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">天</div>
+          <!-- 概览数字 -->
+          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 mb-3">
+            <div class="metric">
+              <div class="metric-label">累计值班</div>
+              <div class="metric-value">{{ employeeData.overview.total_duty_days }}</div>
+              <div class="metric-sub">天</div>
             </div>
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">统计天数</div>
-              <div
-                class="font-display text-2xl font-semibold num text-blue-600"
-              >
-                {{ employeeData.overview.eligible_total }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">
-                {{ employeeData.monthly_trend?.length || 0 }}个月累计
-              </div>
+            <div class="metric">
+              <div class="metric-label">统计天数</div>
+              <div class="metric-value">{{ employeeData.overview.eligible_total }}</div>
+              <div class="metric-sub">{{ employeeData.monthly_trend?.length || 0 }} 个月累计</div>
             </div>
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">
-                工作日(含调休补班)频率
-              </div>
-              <div
-                class="font-display text-2xl font-semibold num text-green-600"
-              >
-                {{ freqDescription(employeeData.overview.freq_workday) }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">
-                {{ overviewFreqFormula("workday") }}
-              </div>
+            <div class="metric">
+              <div class="metric-label">工作日(含调休补班)频率</div>
+              <div class="metric-value" style="color: #217b57">{{ freqDescription(employeeData.overview.freq_workday) }}</div>
+              <div class="metric-sub">{{ overviewFreqFormula("workday") }}</div>
             </div>
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">周末频率</div>
-              <div
-                class="font-display text-2xl font-semibold num text-blue-600"
-              >
-                {{ freqDescription(employeeData.overview.freq_weekend) }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">
-                {{ overviewFreqFormula("weekend") }}
-              </div>
+            <div class="metric">
+              <div class="metric-label">周末频率</div>
+              <div class="metric-value" style="color: #335c96">{{ freqDescription(employeeData.overview.freq_weekend) }}</div>
+              <div class="metric-sub">{{ overviewFreqFormula("weekend") }}</div>
             </div>
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">节假日频率</div>
-              <div class="font-display text-2xl font-semibold num text-red-500">
-                {{ freqDescription(employeeData.overview.freq_holiday) }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">
-                {{ overviewFreqFormula("holiday") }}
-              </div>
+            <div class="metric">
+              <div class="metric-label">节假日频率</div>
+              <div class="metric-value" style="color: #b6333a">{{ freqDescription(employeeData.overview.freq_holiday) }}</div>
+              <div class="metric-sub">{{ overviewFreqFormula("holiday") }}</div>
             </div>
-            <div class="card p-4">
-              <div class="text-xs text-gray-500 mb-1">综合频率</div>
-              <div
-                class="font-display text-2xl font-semibold num text-amber-600"
-              >
-                {{ freqDescription(employeeData.overview.frequency) }}
-              </div>
-              <div class="text-[10px] text-gray-400 mt-1">
-                {{ overviewFreqFormula("total") }}
-              </div>
+            <div class="metric">
+              <div class="metric-label">综合频率</div>
+              <div class="metric-value" style="color: #ad6c1a">{{ freqDescription(employeeData.overview.frequency) }}</div>
+              <div class="metric-sub">{{ overviewFreqFormula("total") }}</div>
             </div>
           </div>
 
-          <!-- 图表区：上下布局 -->
-          <div class="grid grid-cols-1 gap-4 mb-4">
-            <div class="card p-4">
-              <div class="section-title mb-3">月度值班趋势</div>
+          <!-- 图表区 -->
+          <div class="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-3 mb-3">
+            <div class="card p-3.5">
+              <div class="section-title mb-2">月度值班趋势</div>
               <div ref="trendChartRef" style="width: 100%; height: 280px"></div>
             </div>
-            <div class="card p-4">
-              <div class="section-title mb-3">日期性质分布</div>
-              <div ref="pieChartRef" style="width: 100%; height: 300px"></div>
+            <div class="card p-3.5">
+              <div class="section-title mb-2">日期性质分布</div>
+              <div ref="pieChartRef" style="width: 100%; height: 280px"></div>
             </div>
           </div>
 
-          <!-- 月度频率明细表格（配色与 Stats.vue 一致，无"可值班"列） -->
-          <div class="card mb-4">
-            <div
-              class="px-5 py-4 border-b border-gray-200 flex items-center justify-between flex-wrap gap-3"
-            >
+          <!-- 月度频率明细表格 -->
+          <div class="card mb-3">
+            <div class="flex items-center justify-between px-3.5 py-2.5 flex-wrap gap-3" style="border-bottom: 1px solid var(--color-border)">
               <div class="section-title">月度频率明细</div>
-              <div class="flex items-center gap-2 text-xs text-gray-500">
-                <span>频率计算：</span>
-                <div class="flex gap-1">
+              <div class="flex items-center gap-2 text-xs" style="color: var(--color-muted)">
+                <span>频率计算</span>
+                <div class="seg">
                   <button
                     v-for="opt in [
-                      {
-                        value: 'workday',
-                        label: '工作日(含调休补班)',
-                        color: '#10b981',
-                      },
-                      { value: 'weekend', label: '周末', color: '#409eff' },
-                      { value: 'holiday', label: '节假日', color: '#ef4444' },
+                      { value: 'workday', label: '工作日(含调休补班)', color: '#217b57' },
+                      { value: 'weekend', label: '周末', color: '#335c96' },
+                      { value: 'holiday', label: '节假日', color: '#b6333a' },
                     ]"
                     :key="opt.value"
-                    class="px-2 py-0.5 rounded text-xs font-medium transition-colors border"
-                    :class="
-                      freqTypes.includes(opt.value)
-                        ? 'text-white border-transparent'
-                        : 'bg-white text-gray-400 border-gray-200 hover:border-gray-300'
-                    "
-                    :style="
-                      freqTypes.includes(opt.value)
-                        ? { backgroundColor: opt.color, borderColor: opt.color }
-                        : {}
-                    "
+                    class="seg-item"
+                    :class="freqTypes.includes(opt.value) ? 'seg-item-active' : 'opacity-50'"
                     @click="toggleFreqType(opt.value)"
                   >
-                    {{ opt.label }}
+                    <span class="inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle" :style="{ backgroundColor: opt.color }"></span>{{ opt.label }}
                   </button>
                 </div>
               </div>
             </div>
-            <el-table
-              :data="sortedMonthlyTrend"
-              style="width: 100%"
-              size="small"
-              max-height="520"
-            >
+            <el-table :data="sortedMonthlyTrend" style="width: 100%" size="small" max-height="520">
               <el-table-column prop="month" width="100">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('month')"
-                    @click="toggleSort('month')"
-                    >月份 <span v-html="sortIconHtml('month')"></span
-                  ></span>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('month')" @click="toggleSort('month')">月份 <span v-html="sortIconHtml('month')"></span></span>
                 </template>
                 <template #default="{ row }">
                   <span class="num font-medium">{{ row.month }}</span>
                 </template>
               </el-table-column>
-              <el-table-column align="center">
-                <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('workday')"
-                    @click="toggleSort('workday')"
-                    >工作日(含调休补班)
-                    <span v-html="sortIconHtml('workday')"></span
-                  ></span>
-                </template>
+              <el-table-column prop="group_name" label="当时所在组" width="130" align="center">
                 <template #default="{ row }">
-                  <span
-                    class="num"
-                    :class="
-                      sortKey === 'workday'
-                        ? 'font-semibold text-green-600'
-                        : ''
-                    "
-                    >{{ row.workday || 0 }}</span
-                  >
+                  <span class="text-xs" style="color: var(--color-text-secondary)">{{ row.group_name || "-" }}</span>
                 </template>
               </el-table-column>
               <el-table-column align="center">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('weekend')"
-                    @click="toggleSort('weekend')"
-                    >周末 <span v-html="sortIconHtml('weekend')"></span
-                  ></span>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('workday')" @click="toggleSort('workday')">工作日(含调休补班) <span v-html="sortIconHtml('workday')"></span></span>
                 </template>
                 <template #default="{ row }">
-                  <span
-                    class="num"
-                    :class="
-                      sortKey === 'weekend' ? 'font-semibold text-blue-600' : ''
-                    "
-                    >{{ row.weekend || 0 }}</span
-                  >
+                  <span class="num" :class="sortKey === 'workday' ? 'font-semibold' : ''" :style="sortKey === 'workday' ? 'color: #217b57' : ''">{{ row.workday || 0 }}</span>
                 </template>
               </el-table-column>
               <el-table-column align="center">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('holiday')"
-                    @click="toggleSort('holiday')"
-                    >节假日 <span v-html="sortIconHtml('holiday')"></span
-                  ></span>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('weekend')" @click="toggleSort('weekend')">周末 <span v-html="sortIconHtml('weekend')"></span></span>
                 </template>
                 <template #default="{ row }">
-                  <span
-                    class="num"
-                    :class="
-                      sortKey === 'holiday' ? 'font-semibold text-red-500' : ''
-                    "
-                    >{{ row.holiday || 0 }}</span
-                  >
+                  <span class="num" :class="sortKey === 'weekend' ? 'font-semibold' : ''" :style="sortKey === 'weekend' ? 'color: #335c96' : ''">{{ row.weekend || 0 }}</span>
                 </template>
               </el-table-column>
               <el-table-column align="center">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('total')"
-                    @click="toggleSort('total')"
-                    >合计 <span v-html="sortIconHtml('total')"></span
-                  ></span>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('holiday')" @click="toggleSort('holiday')">节假日 <span v-html="sortIconHtml('holiday')"></span></span>
                 </template>
                 <template #default="{ row }">
-                  <span
-                    class="num"
-                    :class="
-                      sortKey === 'total'
-                        ? 'font-semibold text-amber-600'
-                        : 'font-semibold text-gray-700'
-                    "
-                    >{{ row.total }}</span
-                  >
+                  <span class="num" :class="sortKey === 'holiday' ? 'font-semibold' : ''" :style="sortKey === 'holiday' ? 'color: #b6333a' : ''">{{ row.holiday || 0 }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column align="center">
+                <template #header>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('total')" @click="toggleSort('total')">合计 <span v-html="sortIconHtml('total')"></span></span>
+                </template>
+                <template #default="{ row }">
+                  <span class="num font-semibold" :style="sortKey === 'total' ? 'color: #ad6c1a' : 'color: var(--color-text)'">{{ row.total }}</span>
                 </template>
               </el-table-column>
               <el-table-column align="center" min-width="140">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none"
-                    :class="sortHeaderClass('freq')"
-                    @click="toggleSort('freq')"
-                    >{{ customFreqLabel }}
-                    <span v-html="sortIconHtml('freq')"></span
-                  ></span>
+                  <span class="cursor-pointer select-none" :class="sortHeaderClass('freq')" @click="toggleSort('freq')">{{ customFreqLabel }} <span v-html="sortIconHtml('freq')"></span></span>
                 </template>
                 <template #default="{ row }">
-                  <span class="num text-sm font-semibold text-purple-600">
-                    {{
-                      customFreq(row) === "-" ? "-" : `每${customFreq(row)}天`
-                    }}
+                  <span class="num text-[13px] font-semibold" style="color: var(--color-primary)">
+                    {{ customFreq(row) === "-" ? "-" : `每${customFreq(row)}天` }}
                   </span>
-                  <div class="text-[10px] text-gray-400">
+                  <div class="text-[10px]" style="color: var(--color-faint)">
                     {{ freqFormula(row) }}
                   </div>
                 </template>
@@ -1267,16 +1126,10 @@ function weekdayLabel(dateStr) {
 
           <!-- 所有值班记录（日期可排序 + 性质可筛选） -->
           <div class="card">
-            <div
-              class="px-5 py-4 border-b border-gray-200 flex items-center justify-between"
-            >
+            <div class="flex items-center justify-between px-3.5 py-2.5" style="border-bottom: 1px solid var(--color-border)">
               <div class="section-title">所有值班记录</div>
-              <div class="text-xs text-gray-500">
-                共
-                <span class="num font-semibold text-gray-700">{{
-                  filteredSortedDuties.length
-                }}</span>
-                条
+              <div class="text-xs" style="color: var(--color-muted)">
+                共 <span class="num font-semibold" style="color: var(--color-text-secondary)">{{ filteredSortedDuties.length }}</span> 条
               </div>
             </div>
             <el-table
@@ -1288,14 +1141,9 @@ function weekdayLabel(dateStr) {
             >
               <el-table-column label="日期" prop="date" width="120">
                 <template #header>
-                  <span
-                    class="cursor-pointer select-none flex items-center gap-1"
-                    @click="toggleDutiesSort"
-                  >
+                  <span class="cursor-pointer select-none flex items-center gap-1" @click="toggleDutiesSort">
                     日期
-                    <span
-                      :style="`color:${dutiesSortOrder === 'asc' ? '#10b981' : '#409eff'};font-weight:bold`"
-                    >
+                    <span :style="`color:${dutiesSortOrder === 'asc' ? '#217b57' : '#3f4bd0'};font-weight:bold`">
                       {{ dutiesSortOrder === "asc" ? "↑" : "↓" }}
                     </span>
                   </span>
@@ -1306,24 +1154,27 @@ function weekdayLabel(dateStr) {
               </el-table-column>
               <el-table-column label="星期" width="80" align="center">
                 <template #default="{ row }">
-                  <span class="text-gray-500 text-xs">{{
-                    weekdayLabel(row.date)
-                  }}</span>
+                  <span class="text-xs" style="color: var(--color-muted)">{{ weekdayLabel(row.date) }}</span>
                 </template>
               </el-table-column>
               <el-table-column
                 label="性质"
                 prop="day_type"
                 column-key="day_type"
-                width="120"
+                width="132"
                 align="center"
                 :filters="dayTypeFilters"
                 :filter-method="(value, row) => row.day_type === value"
               >
                 <template #default="{ row }">
-                  <span class="day-badge" :class="dayTypeColor(row.day_type)">{{
-                    dayTypeLabel(row.day_type)
-                  }}</span>
+                  <!-- 节假日直接以节日名展示（如「清明节」），不再重复写「节假日」 -->
+                  <span v-if="row.day_type === 'holiday' && row.holiday_name" class="day-badge day-badge-holiday">{{ row.holiday_name }}</span>
+                  <span v-else class="day-badge" :class="'day-badge-' + row.day_type">{{ dayTypeLabel(row.day_type) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="时段" width="90" align="center">
+                <template #default="{ row }">
+                  <span class="pill pill-neutral">{{ row.slot_label || "全天" }}</span>
                 </template>
               </el-table-column>
               <el-table-column label="值班组" prop="group_name" width="140">
@@ -1333,14 +1184,8 @@ function weekdayLabel(dateStr) {
               </el-table-column>
               <el-table-column label="同班人员">
                 <template #default="{ row }">
-                  <span
-                    v-if="row.coworkers.length === 0"
-                    class="text-gray-400 text-xs"
-                    >单独值班</span
-                  >
-                  <span v-else class="text-gray-700">{{
-                    row.coworkers.join("、")
-                  }}</span>
+                  <span v-if="row.coworkers.length === 0" class="text-xs" style="color: var(--color-faint)">单独值班</span>
+                  <span v-else style="color: var(--color-text-secondary)">{{ row.coworkers.join("、") }}</span>
                 </template>
               </el-table-column>
             </el-table>
@@ -1348,21 +1193,17 @@ function weekdayLabel(dateStr) {
         </template>
 
         <!-- 无数据 -->
-        <div v-else class="card p-16 text-center">
-          <el-icon size="40" class="text-gray-300 mb-3"
-            ><DataAnalysis
-          /></el-icon>
-          <div class="text-gray-500 mb-2">该区间暂无值班数据</div>
-          <div class="text-xs text-gray-400">
-            请切换其他时间段或选择其他人员
-          </div>
+        <div v-else class="card p-14 text-center">
+          <el-icon size="28" class="mb-2" style="color: var(--color-faint)"><DataAnalysis /></el-icon>
+          <div class="text-[13px] mb-1" style="color: var(--color-text-secondary)">该区间暂无值班数据</div>
+          <div class="text-xs" style="color: var(--color-faint)">请切换其他时间段或选择其他人员</div>
         </div>
       </template>
 
       <!-- 未选择人员 -->
-      <div v-else-if="!loading" class="card p-16 text-center">
-        <el-icon size="40" class="text-gray-300 mb-3"><UserFilled /></el-icon>
-        <div class="text-gray-500 mb-2">请从上方选择一位人员查看值班分析</div>
+      <div v-else-if="!loading" class="card p-14 text-center">
+        <el-icon size="28" class="mb-2" style="color: var(--color-faint)"><UserFilled /></el-icon>
+        <div class="text-[13px]" style="color: var(--color-text-secondary)">请从上方选择一位人员查看值班分析</div>
       </div>
     </div>
   </div>

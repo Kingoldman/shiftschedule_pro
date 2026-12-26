@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import CurrentUser, get_current_employee
 from app.models.schedule import Schedule
+from app.services.schedule_service import slot_label_of
 
 router = APIRouter()
 
@@ -90,6 +91,7 @@ def get_my_schedule(
 
     days = []
     summary = _empty_summary()
+    counted_dates: set[str] = set()
     for item in record.schedule_json or []:
         employees = item.get("employees") or []
         if not any(e.get("id") == current.employee_id for e in employees):
@@ -113,12 +115,19 @@ def get_my_schedule(
                     for e in employees
                     if e.get("id") != current.employee_id
                 ],
+                "slot_codes": item.get("slot_codes") or [],
+                "slot_names": item.get("slot_names") or [],
+                "all_day": item.get("all_day"),
+                "slot_label": slot_label_of(item),
             }
         )
-        norm = _normalize(raw_type)
-        if norm in summary:
-            summary[norm] += 1
-        summary["total"] += 1
+        # 人日去重：同一天多个时段分别展示明细，但合计只计 1 天
+        if item_date not in counted_dates:
+            counted_dates.add(item_date)
+            norm = _normalize(raw_type)
+            if norm in summary:
+                summary[norm] += 1
+            summary["total"] += 1
 
     days.sort(key=lambda x: x["date"])
     return {

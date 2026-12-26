@@ -9,12 +9,23 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.deps import ROLE_ADMIN, ROLE_EMPLOYEE, CurrentUser, get_current_user
+from app.core.deps import (
+    ROLE_ADMIN,
+    ROLE_EMPLOYEE,
+    CurrentUser,
+    get_current_admin,
+    get_current_user,
+)
 from app.core.security import verify_password, create_access_token, hash_password
 from app.models.admin import Admin
 from app.models.audit_log import AuditLog
 from app.models.employee_account import EmployeeAccount
 from app.schemas.admin import AdminLogin, Token, MeOut, ChangePassword
+from app.services.step_up import (
+    STEP_UP_TTL_SECONDS,
+    create_step_up_token,
+    resolve_scope,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -70,6 +81,93 @@ def _record_login_fail(username: str, request: Request) -> None:
 def _reset_login_fail(username: str) -> None:
     _login_fails.pop(username, None)
     _login_locked_until.pop(username, None)
+
+
+# ---------------------------------------------------------------------------
+# 管理员二次验证（step-up）密码尝试限流：按管理员 ID 计数，防止在线爆破
+# ---------------------------------------------------------------------------
+_step_up_fails: dict[int, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
+_step_up_locked_until: dict[int, float] = {}
+
+
+def _check_step_up_allowed(admin_id: int) -> None:
+    now = time.time()
+    locked_until = _step_up_locked_until.get(admin_id, 0)
+    if locked_until > now:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"二次验证失败次数过多，请 {int(locked_until - now)} 秒后再试",
+        )
+    if locked_until and locked_until <= now:
+        _step_up_locked_until.pop(admin_id, None)
+        _step_up_fails[admin_id] = (0, 0.0)
+
+
+def _record_step_up_fail(admin_id: int) -> None:
+    now = time.time()
+    fails, first_at = _step_up_fails[admin_id]
+    if first_at and now - first_at > _LOGIN_LOCK_SECONDS:
+        fails, first_at = 0, now
+    fails += 1
+    _step_up_fails[admin_id] = (fails, first_at or now)
+    if fails >= _LOGIN_MAX_FAILS:
+        _step_up_locked_until[admin_id] = now + _LOGIN_LOCK_SECONDS
+        _step_up_fails[admin_id] = (0, now)
+        logger.warning("管理员 %s 二次验证密码连续失败，已锁定 %s 秒", admin_id, _LOGIN_LOCK_SECONDS)
+
+
+@router.post("/step-up/challenge")
+def step_up_challenge(
+    body: dict,
+    current: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """获取二次验证的确认短句（由后端按对象生成，绑定范围）"""
+    info = resolve_scope(db, body.get("scope"))
+    return {
+        "scope": info["scope"],
+        "target_label": info["target_label"],
+        "phrase": info["phrase"],
+        "expires_in": STEP_UP_TTL_SECONDS,
+    }
+
+
+@router.post("/step-up")
+def step_up_verify(
+    body: dict,
+    current: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """管理员二次验证：输入当前密码 + 完整确认短句（+可选原因）换取一次性凭证"""
+    _check_step_up_allowed(current.id)
+    info = resolve_scope(db, body.get("scope"))
+    phrase = str(body.get("phrase") or "").strip()
+    if phrase != info["phrase"]:
+        raise HTTPException(status_code=400, detail="确认短句不一致，请按提示完整输入")
+    if not verify_password(str(body.get("password") or ""), current.hashed_password):
+        _record_step_up_fail(current.id)
+        raise HTTPException(status_code=400, detail="当前管理员密码错误")
+    _step_up_fails.pop(current.id, None)
+    _step_up_locked_until.pop(current.id, None)
+
+    token, raw = create_step_up_token(db, current, info["scope"], body.get("reason"))
+    db.add(
+        AuditLog(
+            actor=current.username,
+            action="step_up_issued",
+            target_type="auth",
+            target_id=info["scope"],
+            detail=f"管理员二次验证通过：{info['target_label']}；原因：{token.reason or '未填写'}（5 分钟内一次性有效）",
+        )
+    )
+    db.commit()
+    return {
+        "token": raw,
+        "scope": token.scope,
+        "reason": token.reason,
+        "expires_in": STEP_UP_TTL_SECONDS,
+        "expires_at": token.expires_at.isoformat(),
+    }
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:

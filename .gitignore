@@ -16,6 +16,9 @@ wheels/
 #================
 .trae
 .workbuddy
+.scratch
+.screenshots
+*.miora
 # ===== 虚拟环境 =====
 .venv/
 venv/
@@ -36,7 +39,8 @@ backend/.env
 *.sqlite3
 backend/*.db
 backend/*.sqlite
-
+*.db-shm
+*.db-wal
 # ===== 前端 (Node.js) =====
 node_modules/
 frontend/node_modules/

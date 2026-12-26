@@ -3,6 +3,8 @@
 注意：batch/sort 路由必须放在 /{group_id} 之前，
 否则 "batch" 会被当作 group_id 参数匹配。
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -13,6 +15,7 @@ from app.core.deps import get_current_admin
 from app.models.admin import Admin
 from app.models.group import ShiftGroup
 from app.models.employee import Employee
+from app.models.employee_account import EmployeeAccount
 from app.models.state_log import EmployeeStateLog
 from app.models.audit_log import AuditLog
 from app.schemas.group import (
@@ -45,17 +48,21 @@ def _add_audit(
     )
 
 
+# 只读：排班管理页展示组名/组顺序需要组列表，未登录访客也能查看
 @router.get(
     "",
     response_model=list[GroupOut],
-    dependencies=[Depends(get_current_admin)],
 )
 def list_groups(db: Session = Depends(get_db)):
     """获取所有组（按 order_id 排序，含成员数量）"""
     groups = db.query(ShiftGroup).order_by(ShiftGroup.order_id.asc()).all()
     counts = dict(
         db.query(Employee.group_id, func.count(Employee.id))
-        .filter(Employee.state == 1, Employee.group_id.isnot(None))
+        .filter(
+            Employee.state == 1,
+            Employee.group_id.isnot(None),
+            Employee.deleted_at.is_(None),
+        )
         .group_by(Employee.group_id)
         .all()
     )
@@ -182,17 +189,34 @@ def _create_group_with_employees(
             continue
         # 不值班员工 state=0，不分配组；值班员工 state=1，分配到当前组
         group_id = g.id if emp_state == 1 else None
-        e = Employee(name=emp_name, order_id=order, state=emp_state, group_id=group_id)
-        db.add(e)
+        # 同名已删除人员 → 接续其历史（复用 id），否则新建。
+        # 物理删除后重建同名人员会拿到新 id，旧排班记录按 id 匹配不上，统计会断链。
+        gone = (
+            db.query(Employee)
+            .filter(Employee.name == emp_name, Employee.deleted_at.isnot(None))
+            .order_by(Employee.deleted_at.desc())
+            .first()
+        )
+        if gone:
+            e = gone
+            e.deleted_at = None
+            e.order_id = order
+            e.state = emp_state
+            e.group_id = group_id
+            verb = "导入并接续历史"
+        else:
+            e = Employee(name=emp_name, order_id=order, state=emp_state, group_id=group_id)
+            db.add(e)
+            verb = "导入员工"
         db.flush()  # 确保 e.id 已生成，避免 EmployeeStateLog.employee_id 为 None
         existing_emp_names.add(emp_name)
         created += 1
         db.add(EmployeeStateLog(
             employee_id=e.id,
             employee_name=(
-                f"导入员工:{e.name}，分配至第{g.order_id}组「{g.name}」"
+                f"{verb}:{e.name}，分配至第{g.order_id}组「{g.name}」"
                 if emp_state == 1
-                else f"导入员工:{e.name}（不值班）"
+                else f"{verb}:{e.name}（不值班）"
             ),
             old_state=0,
             new_state=emp_state,
@@ -219,7 +243,9 @@ def import_groups(
     skipped_employees = 0
 
     existing_group_names = {g.name for g in db.query(ShiftGroup).all()}
-    existing_emp_names = {e.name for e in db.query(Employee).all()}
+    existing_emp_names = {
+        e.name for e in db.query(Employee).filter(Employee.deleted_at.is_(None)).all()
+    }
     max_order = db.query(ShiftGroup).count()
 
     for idx, item in enumerate(body):
@@ -287,9 +313,21 @@ def import_groups_overwrite(
             seen_emp_names.add(emp_name)
 
     try:
-        # 先删除所有员工（必须先删员工，因为外键依赖组）
-        db.query(EmployeeStateLog).delete()
-        db.query(Employee).delete()
+        # 覆盖导入：原有员工改为「已删除」（软删除），不物理删除。
+        # 物理删除会让历史排班记录里的员工 id 失去对应关系，统计断链；
+        # 员工变更日志（留档表）同样保留，不再随覆盖导入清空。
+        now = datetime.now()
+        for e in db.query(Employee).filter(Employee.deleted_at.is_(None)).all():
+            e.deleted_at = now
+            e.group_id = None
+            e.state = 0
+            account = (
+                db.query(EmployeeAccount)
+                .filter(EmployeeAccount.employee_id == e.id)
+                .first()
+            )
+            if account:
+                account.is_active = False
         db.query(ShiftGroup).delete()
         db.flush()
 
